@@ -266,6 +266,80 @@ void test_deve_devolver_trecho_truncado_quando_timeout_expirar_antes_do_depois()
     facade->stopCapture();
 }
 
+// Replay que chegou ao fim (o caso da VM): o pos-evento nunca vai chegar.
+// Antes, cada pedido esperava o timeout inteiro; agora sai na hora, truncado.
+void test_nao_deve_esperar_o_pos_evento_quando_a_fonte_ja_tiver_parado() {
+    auto source = std::make_unique<ManualFrameSource>();
+    auto* raw = source.get();
+    auto cfg = config(30.0);
+    cfg.stalledSourceSeconds = 0.1;
+    auto facade = make_facade(cfg, std::move(source));
+    facade->startCapture("ignored");
+    for (int second = 0; second <= 10; ++second) {
+        raw->emit(second * S);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ODS_CHECK(facade->sourceStalled());
+
+    const auto begin = std::chrono::steady_clock::now();
+    const auto segment = facade->extractAround(10 * S, 2.0, 5.0, 5.0);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+
+    ODS_CHECK(elapsed < std::chrono::milliseconds(500));
+    ODS_CHECK(segment.isTruncatedAtEnd);
+    ODS_CHECK(segment.lastCaptureTsNs() == 10 * S);
+    facade->stopCapture();
+}
+
+// A fonte para NO MEIO da espera: a extracao percebe e sai, sem o timeout.
+void test_deve_parar_de_esperar_quando_a_fonte_parar_durante_a_espera() {
+    auto source = std::make_unique<ManualFrameSource>();
+    auto* raw = source.get();
+    auto cfg = config(30.0);
+    cfg.stalledSourceSeconds = 0.3;
+    auto facade = make_facade(cfg, std::move(source));
+    facade->startCapture("ignored");
+    for (int second = 0; second <= 10; ++second) {
+        raw->emit(second * S);
+    }
+    ODS_CHECK(!facade->sourceStalled());
+
+    const auto begin = std::chrono::steady_clock::now();
+    const auto segment = facade->extractAround(10 * S, 2.0, 5.0, 5.0);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+
+    ODS_CHECK(elapsed >= std::chrono::milliseconds(250));
+    ODS_CHECK(elapsed < std::chrono::seconds(2));
+    ODS_CHECK(segment.isTruncatedAtEnd);
+    facade->stopCapture();
+}
+
+// Fonte viva (quadros chegando): continua esperando o pos-evento como antes.
+void test_deve_continuar_esperando_o_pos_evento_quando_a_fonte_estiver_viva() {
+    auto source = std::make_unique<ManualFrameSource>();
+    auto* raw = source.get();
+    auto cfg = config(30.0);
+    cfg.stalledSourceSeconds = 0.3;
+    auto facade = make_facade(cfg, std::move(source));
+    facade->startCapture("ignored");
+    for (int second = 0; second <= 10; ++second) {
+        raw->emit(second * S);
+    }
+    // Um quadro a cada 100 ms (abaixo do limite de 300 ms) ate cobrir o pos.
+    std::thread live([raw] {
+        for (int second = 11; second <= 13; ++second) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            raw->emit(second * S);
+        }
+    });
+    const auto segment = facade->extractAround(10 * S, 2.0, 3.0, 5.0);
+    live.join();
+
+    ODS_CHECK(!segment.isTruncatedAtEnd);
+    ODS_CHECK(segment.lastCaptureTsNs() == 13 * S);
+    facade->stopCapture();
+}
+
 // Quem espera pelo pos-evento precisa ser liberado assim que a captura para,
 // e nao so quando o timeout (aqui 10 s) expirar.
 void test_deve_liberar_extracao_pendente_quando_captura_for_parada() {
@@ -842,6 +916,9 @@ int main() {
     test_deve_entregar_trecho_truncado_quando_janela_so_comecar_antes_do_quadro_mais_antigo();
     test_deve_lancar_out_of_buffer_quando_sessao_mudar_durante_a_espera_do_pos_evento();
     test_deve_recusar_subir_quando_janela_nao_cobrir_a_profundidade_exigida();
+    test_nao_deve_esperar_o_pos_evento_quando_a_fonte_ja_tiver_parado();
+    test_deve_parar_de_esperar_quando_a_fonte_parar_durante_a_espera();
+    test_deve_continuar_esperando_o_pos_evento_quando_a_fonte_estiver_viva();
 
     std::cout << "test_s4_ring_buffer_runtime: all tests passed\n";
     return 0;

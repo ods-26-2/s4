@@ -181,6 +181,25 @@ void test_deve_migrar_banco_antigo_preenchendo_tipo_e_prazo_quando_abrir() {
     std::filesystem::remove(dbPath);
 }
 
+// Bancos gravados antes da correcao do event_id: capturas sem evento guardavam
+// o proprio clip_id como event_id. Ao abrir, elas voltam a ficar sem evento;
+// clipes com evento de verdade nao mudam.
+void test_deve_limpar_event_id_copiado_do_clip_id_quando_abrir() {
+    const std::string dbPath = make_temp_db_path() + ".evento";
+    {
+        infrastructure::SQLiteMediaClipRepository repo(dbPath);
+        repo.save(make_clip("captura-antiga", "captura-antiga", true, false));
+        repo.save(make_clip("clipe-de-evento", "evt-real", true, false));
+    }
+    infrastructure::SQLiteMediaClipRepository reopened(dbPath);
+    const auto capture = reopened.findById("captura-antiga");
+    const auto withEvent = reopened.findById("clipe-de-evento");
+    ODS_CHECK(capture.has_value() && capture->eventId().empty());
+    ODS_CHECK(withEvent.has_value() && withEvent->eventId() == "evt-real");
+    ODS_CHECK(reopened.findByEventId("captura-antiga").empty());
+    std::filesystem::remove(dbPath);
+}
+
 int main() {
     std::cout << "Running S4 SQLite Repository Integration Tests...\n";
     test_deve_persistir_e_recuperar_clipe_com_pois();
@@ -190,6 +209,7 @@ int main() {
     test_deve_recuperar_dados_apos_reabrir_database();
     test_deve_persistir_tipo_e_expires_at_quando_clipe_for_salvo();
     test_deve_migrar_banco_antigo_preenchendo_tipo_e_prazo_quando_abrir();
+    test_deve_limpar_event_id_copiado_do_clip_id_quando_abrir();
     std::cout << "All S4 SQLite tests passed successfully!\n";
     return 0;
 }

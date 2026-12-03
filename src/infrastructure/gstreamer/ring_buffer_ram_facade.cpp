@@ -1,5 +1,6 @@
 #include "s4/infrastructure/gstreamer/ring_buffer_ram_facade.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <utility>
@@ -102,6 +103,7 @@ void RingBufferRAMFacade::onFrame(const CapturedFrame& frame) {
             } else {
                 ingest(frame);
             }
+            m_lastFrameAt = std::chrono::steady_clock::now();
         } catch (const domain::DomainError& error) {
             // Quadro invalido nao derruba a captura: e contado e registrado,
             // porque B2 exige que nada seja descartado silenciosamente.
@@ -257,11 +259,25 @@ application::ExtractedSegment RingBufferRAMFacade::extractCaptureWindow(
     // prender a thread do chamador ate o timeout.
     rejectIfOutOfBuffer(window);
     const std::uint64_t generation = m_sessionGeneration;
-    const auto timeout = std::chrono::duration<double>(waitTimeoutSeconds);
-    m_frameArrived.wait_for(lock, timeout, [this, &window, generation] {
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(waitTimeoutSeconds));
+    const auto done = [this, &window, generation] {
         return !m_isCapturing.load() || m_sessionGeneration != generation ||
                hasReached(window.endNs());
-    });
+    };
+    // Espera em fatias curtas para notar uma fonte que PAROU no meio da
+    // espera: sem quadro novo, o pos-evento nunca chega, e o timeout inteiro
+    // (20 s por evento do S2) so prenderia quem pediu o clipe — foi isso que
+    // travou o consumidor Kafka com o replay encerrado na VM.
+    while (!done() && !isStalledLocked()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        m_frameArrived.wait_for(lock, std::min<std::chrono::steady_clock::duration>(
+            deadline - now, std::chrono::milliseconds(100)));
+    }
     // stopCapture() pode ter fechado a arena enquanto esperavamos o pos-evento.
     if (!m_isCapturing.load()) {
         throw domain::BufferNotRunningError("capture stopped while waiting for the post-event");
@@ -307,6 +323,22 @@ void RingBufferRAMFacade::rejectIfOutOfBuffer(const CaptureWindow& window) const
 
 bool RingBufferRAMFacade::hasReached(Nanoseconds targetTsNs) const {
     return !m_ringBuffer->empty() && m_ringBuffer->newestCaptureTsNs() >= targetTsNs;
+}
+
+// Chamado com m_mutex travado. Antes do primeiro quadro a fonte nao esta
+// "parada", so ainda nao comecou: quem espera os primeiros quadros continua
+// esperando ate o timeout, como antes.
+bool RingBufferRAMFacade::isStalledLocked() const {
+    if (!m_lastFrameAt.has_value()) {
+        return false;
+    }
+    const auto silence = std::chrono::steady_clock::now() - *m_lastFrameAt;
+    return silence > std::chrono::duration<double>(m_config.stalledSourceSeconds);
+}
+
+bool RingBufferRAMFacade::sourceStalled() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return isStalledLocked();
 }
 
 // ------------------------------------------------------------------ inspecao

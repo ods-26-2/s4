@@ -244,6 +244,32 @@ void test_deve_responder_410_sem_caminho_quando_clipe_vencer_ou_for_expurgado() 
     server.stop();
 }
 
+// O descritor HTTP e o payload de ods.s4.clip dizem a mesma coisa sobre o
+// evento: o event_id quando ha um, null quando a captura nao tem evento.
+void test_deve_expor_event_id_no_descritor_e_null_sem_evento() {
+    auto repository = std::make_shared<infrastructure::InMemoryMediaClipRepository>();
+    const auto now = std::chrono::system_clock::now();
+    const domain::TimeWindow window(now - std::chrono::seconds(10), now);
+    repository->save(domain::MediaClip(
+        "clip-com-evento", "6d9f2b1c-3e4a-4b5c-8d6e-7f8a9b0c1d2e", "/nvme/clips/a.mp4", "sha",
+        window, true, false, now, {}, domain::MediaKind::VideoClip, now + std::chrono::hours(1)));
+    repository->save(domain::MediaClip(
+        "clip-sem-evento", "", "/nvme/clips/b.mp4", "sha",
+        window, true, false, now, {}, domain::MediaKind::VideoClip, now + std::chrono::hours(1)));
+    presentation::ClipDescriptorHttpServer server(repository);
+    ODS_CHECK(server.bind(0) && server.start());
+
+    const auto withEvent = get_until(server.port(), "/api/v1/clips/clip-com-evento", 200);
+    ODS_CHECK(withEvent && withEvent->status == 200);
+    ODS_CHECK(withEvent->body.find("\"event_id\": \"6d9f2b1c-3e4a-4b5c-8d6e-7f8a9b0c1d2e\"") !=
+              std::string::npos);
+
+    const auto withoutEvent = get_until(server.port(), "/api/v1/clips/clip-sem-evento", 200);
+    ODS_CHECK(withoutEvent && withoutEvent->status == 200);
+    ODS_CHECK(withoutEvent->body.find("\"event_id\": null") != std::string::npos);
+    server.stop();
+}
+
 int main() {
     std::cout << "Running S4 HTTP Server Integration Tests...\n";
     test_deve_responder_200_com_json_dto_quando_clipe_existe();
@@ -254,6 +280,7 @@ int main() {
     test_deve_expor_cors_no_get_e_no_preflight();
     test_deve_expor_media_type_e_expires_at_quando_clipe_estiver_no_prazo();
     test_deve_responder_410_sem_caminho_quando_clipe_vencer_ou_for_expurgado();
+    test_deve_expor_event_id_no_descritor_e_null_sem_evento();
     std::cout << "All S4 HTTP tests passed successfully!\n";
     return 0;
 }

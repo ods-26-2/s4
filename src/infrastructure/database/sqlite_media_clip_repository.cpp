@@ -222,6 +222,11 @@ void SQLiteMediaClipRepository::migrateSchema() {
         " WHERE media_type IS NULL;"
         "UPDATE media_clips SET expires_at_ms = created_at_ms + 604800000"
         " WHERE expires_at_ms IS NULL;"
+        // Ate a correcao do event_id, capturas sem evento eram gravadas com o
+        // proprio clip_id no lugar do event_id. Nenhum evento real tem o id de
+        // um clipe (o clip_id e um UUID gerado pelo S4), entao essas linhas sao
+        // exatamente as capturas sem evento: voltam a ter event_id vazio.
+        "UPDATE media_clips SET event_id = '' WHERE event_id = clip_id;"
         "CREATE INDEX IF NOT EXISTS idx_media_clips_event_id ON media_clips(event_id);",
         "failed to backfill media_clips");
 }

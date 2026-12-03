@@ -31,4 +31,24 @@ nlohmann::json clip_payload(const domain::MediaClip& clip) {
     return payload;
 }
 
+B3Envelope clip_event_envelope(const domain::MediaClip& clip, const ClipEventContext& context) {
+    B3Envelope envelope;
+    envelope.messageType = "event";
+    envelope.messageId = generate_message_id();
+    envelope.schema = "ods.s4.clip";
+    envelope.schemaVersion = "1.0";
+    envelope.producer = "S4";
+    envelope.publishedAt = now_iso8601_utc();
+    envelope.sourceId = context.sourceId;
+    envelope.sessionId = normalize_uuid(context.sessionId);
+    if (context.correlationId && !context.correlationId->empty()) {
+        envelope.correlationId = *context.correlationId;
+    }
+    envelope.capturedAt = context.capturedAt.value_or(
+        application::to_iso8601(clip.timeWindow().startTime()));
+    envelope.sequence = next_sequence(envelope.producer, *envelope.sessionId);
+    envelope.payload = clip_payload(clip);
+    return envelope;
+}
+
 } // namespace ods::s4::infrastructure

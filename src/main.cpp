@@ -1,6 +1,8 @@
 
 #include "s4/infrastructure/b3_bus/kafka_event_transport.hpp"
 #include "s4/infrastructure/b3_bus/message_router.hpp"
+#include "s4/infrastructure/b3_bus/clip_payload.hpp"
+#include "s4/infrastructure/b3_bus/extraction_worker.hpp"
 #include "s4/infrastructure/b3_bus/handlers/session_started_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
@@ -710,6 +712,7 @@ int main(int argc, char* argv[]) {
     // Kafka/B3 event bus integration
     std::shared_ptr<ods::s4::infrastructure::IEventTransport> kafkaTransport;
     std::shared_ptr<ods::s4::infrastructure::MessageRouter> messageRouter;
+    std::shared_ptr<ods::s4::infrastructure::ExtractionWorker> extractionWorker;
     if (kafkaEnabled) {
 #ifdef ODS_S4_WITH_KAFKA
         try {
@@ -724,16 +727,43 @@ int main(int argc, char* argv[]) {
         std::cerr << "Kafka requested but not compiled (ODS_S4_WITH_KAFKA disabled)\n";
 #endif
         if (kafkaTransport) {
+            // As extracoes (que esperam o pos-evento) rodam fora da thread do
+            // consumidor: uma rajada de ods.s2.event nao segura mais as
+            // consultas ods.s4.clip.query atras dela.
+            extractionWorker = std::make_shared<ods::s4::infrastructure::ExtractionWorker>();
+            ods::s4::infrastructure::S2CaptureOptions s2Options;
+            s2Options.preSeconds = depth.preRollSeconds;
+            // Evento mais velho que o buffer nao tem mais video; 60 s cobre a
+            // latencia de entrega com folga.
+            s2Options.maxEventAgeSeconds = std::max(60.0, bufferConfig.windowSeconds);
             messageRouter = std::make_shared<ods::s4::infrastructure::MessageRouter>(kafkaTransport);
             messageRouter->register_handler("ods.session.started",
                 ods::s4::infrastructure::SessionStartedHandler(mediaBuffer));
             messageRouter->register_handler("ods.s2.event",
-                ods::s4::infrastructure::S2EventHandler(extractClip, repository, kafkaTransport, cameraId, mediaDir));
+                ods::s4::infrastructure::S2EventHandler(extractClip, repository, kafkaTransport, cameraId,
+                                                        mediaDir, extractionWorker, s2Options));
             messageRouter->register_handler("ods.s4.capture.command",
-                ods::s4::infrastructure::CaptureCommandHandler(extractClip, repository, kafkaTransport, cameraId, mediaDir));
+                ods::s4::infrastructure::CaptureCommandHandler(extractClip, repository, kafkaTransport, cameraId,
+                                                               mediaDir, extractionWorker));
             messageRouter->register_handler("ods.s4.clip.query",
                 ods::s4::infrastructure::ClipQueryHandler(repository, kafkaTransport));
             messageRouter->start();
+            // POST /api/v1/events tambem conclui um clipe, e a 6c publica
+            // ods.s4.clip para TODO clipe, nao so para os pedidos pelo barramento.
+            // O correlation_id e o event_id do POST (sempre presente: a rota
+            // gera um UUID quando o pedido nao traz um).
+            server.setOnClipCreated(
+                [kafkaTransport, extractClip, cameraId](const ods::s4::domain::MediaClip& clip) {
+                    std::string clipSession;
+                    if (const auto buffer = extractClip->captureBuffer()) {
+                        clipSession = buffer->bufferStats().sessionId;
+                    }
+                    kafkaTransport->publish("ods.s4.clip",
+                        ods::s4::infrastructure::clip_event_envelope(
+                            clip, {cameraId, clipSession, clip.eventId(), std::nullopt}));
+                    std::cerr << "HTTP clip published: clip_id=" << clip.clipId()
+                              << " event_id=" << clip.eventId() << std::endl;
+                });
             std::cout << "Kafka/B3 bus enabled: " << kafkaConfig.brokers
                       << " (group " << kafkaConfig.groupId << ")\n";
         }
@@ -805,6 +835,12 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
+    // A fila para ANTES do transporte: a extracao em curso termina e o clipe
+    // dela ainda sai no flush do produtor; os pedidos pendentes sao descartados
+    // (o video deles estava no buffer de RAM, que vai junto).
+    if (extractionWorker) {
+        extractionWorker->stop();
+    }
     if (messageRouter) {
         messageRouter->stop();
     }

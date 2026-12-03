@@ -1,10 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -141,7 +143,11 @@ public:
     // 6c vira capture_ts sem ajuste.
     [[nodiscard]] domain::Nanoseconds toCaptureTsNs(
         std::chrono::system_clock::time_point wallClock
-    ) const;
+    ) const override;
+
+    // Fonte parada: ja entregou quadros nesta sessao, mas nenhum ha mais de
+    // config.stalledSourceSeconds (replay que terminou, camera que caiu).
+    [[nodiscard]] bool sourceStalled() const override;
 
     [[nodiscard]] domain::CaptureTimeBase timeBase() const { return m_clock.timeBase(); }
 
@@ -181,6 +187,7 @@ private:
     void onFrame(const domain::CapturedFrame& frame);
     void ingest(const domain::CapturedFrame& frame);
     [[nodiscard]] bool hasReached(domain::Nanoseconds targetTsNs) const;
+    [[nodiscard]] bool isStalledLocked() const;
     void rejectIfDepthInsufficient() const;
     void rejectIfOutOfBuffer(const domain::CaptureWindow& window) const;
 
@@ -202,6 +209,9 @@ private:
     // extracao que dormiu numa sessao e acordou em outra nao tem mais o "antes".
     std::uint64_t m_sessionGeneration{0};
     std::string m_announcedSessionId;
+    // Protegido por m_mutex: quando o ultimo quadro foi aceito (relogio
+    // monotonico local, nao o de captura). Vazio ate o primeiro quadro.
+    std::optional<std::chrono::steady_clock::time_point> m_lastFrameAt;
 };
 
 } // namespace ods::s4::infrastructure

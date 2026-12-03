@@ -13,6 +13,7 @@ struct PointOfInterestDTO {
 
 struct ClipDescriptorDTO {
     std::string clipId;
+    std::string eventId;             // vazio quando a captura nao tem evento (sai null no JSON)
     std::string fileUri;
     std::string startTimeIso;
     std::string endTimeIso;

@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -140,6 +142,63 @@ void test_deve_criar_clipe_atraves_de_post() {
     server.stop();
 }
 
+std::string legacy_window_body(const std::string& eventId, std::chrono::system_clock::time_point start) {
+    return "{\"event_id\":\"" + eventId + "\",\"start_ms\":" + std::to_string(epoch_ms(start)) +
+           ",\"end_ms\":" + std::to_string(epoch_ms(start) + 30) + "}";
+}
+
+// A 6c publica ods.s4.clip para todo clipe concluido: o POST avisa quem liga o
+// barramento (o main) e devolve o event_id no descritor.
+void test_post_deve_devolver_event_id_e_avisar_o_clipe_criado() {
+    const auto start = std::chrono::system_clock::now();
+    Fixture fixture;
+    fixture.buffer->feedFrame({to_bytes("FRAME_00"), start});
+    fixture.buffer->feedFrame({to_bytes("FRAME_01"), start + std::chrono::milliseconds(10)});
+
+    std::mutex mutex;
+    std::vector<domain::MediaClip> announced;
+    presentation::ClipDescriptorHttpServer server(
+        fixture.repository, fixture.useCase, fixture.mediaDir.string());
+    server.setOnClipCreated([&mutex, &announced](const domain::MediaClip& clip) {
+        std::lock_guard<std::mutex> lock(mutex);
+        announced.push_back(clip);
+    });
+    ODS_CHECK(server.bind(0) && server.start());
+
+    httplib::Client client("127.0.0.1", server.port());
+    const auto response = post_event(client, legacy_window_body("evt-post-aviso", start));
+    ODS_CHECK(response && response->status == 201);
+    ODS_CHECK(response->body.find("\"event_id\": \"evt-post-aviso\"") != std::string::npos);
+
+    std::lock_guard<std::mutex> lock(mutex);
+    ODS_CHECK(announced.size() == 1u);
+    ODS_CHECK(announced.front().eventId() == "evt-post-aviso");
+    ODS_CHECK(announced.front().clipId() == response_clip_id(response->body));
+    server.stop();
+}
+
+// O clipe ja esta gravado quando o aviso sai: um barramento fora do ar nao
+// pode transformar o POST em erro.
+void test_post_deve_responder_201_mesmo_quando_o_aviso_falhar() {
+    const auto start = std::chrono::system_clock::now();
+    Fixture fixture;
+    fixture.buffer->feedFrame({to_bytes("FRAME_00"), start});
+    fixture.buffer->feedFrame({to_bytes("FRAME_01"), start + std::chrono::milliseconds(10)});
+
+    presentation::ClipDescriptorHttpServer server(
+        fixture.repository, fixture.useCase, fixture.mediaDir.string());
+    server.setOnClipCreated([](const domain::MediaClip&) {
+        throw std::runtime_error("broker fora do ar");
+    });
+    ODS_CHECK(server.bind(0) && server.start());
+
+    httplib::Client client("127.0.0.1", server.port());
+    const auto response = post_event(client, legacy_window_body("evt-post-falha", start));
+    ODS_CHECK(response && response->status == 201);
+    ODS_CHECK(fixture.repository->findByEventId("evt-post-falha").size() == 1u);
+    server.stop();
+}
+
 void test_deve_rejeitar_event_id_invalido() {
     const auto start = std::chrono::system_clock::now();
     Fixture fixture;
@@ -207,6 +266,8 @@ int main() {
     test_deve_rejeitar_event_id_invalido();
     test_deve_rejeitar_janela_invertida();
     test_deve_responder_500_quando_janela_sem_frames();
+    test_post_deve_devolver_event_id_e_avisar_o_clipe_criado();
+    test_post_deve_responder_201_mesmo_quando_o_aviso_falhar();
     std::cout << "All S4 POST event tests passed successfully!\n";
     return 0;
 }
