@@ -57,6 +57,26 @@ public:
     [[nodiscard]] virtual std::chrono::system_clock::time_point toWallClock(
         domain::Nanoseconds captureTsNs
     ) const = 0;
+
+    // O caminho inverso: o instante de um evento do S2 (started_at) ou de um
+    // comando (at, start_at, end_at) chega em relogio de parede e precisa
+    // virar capture_ts para a janela cair no instante certo. A traducao do
+    // componente e linear (uma ancora + soma), entao o padrao inverte
+    // toWallClock em torno do quadro mais recente; o buffer real sobrescreve
+    // com a propria ancora.
+    [[nodiscard]] virtual domain::Nanoseconds toCaptureTsNs(
+        std::chrono::system_clock::time_point wallClock
+    ) const {
+        const domain::Nanoseconds newest = newestCaptureTsNs();
+        return newest + static_cast<domain::Nanoseconds>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                wallClock - toWallClock(newest)).count());
+    }
+
+    // A fonte parou de entregar quadros (replay que terminou, camera caida)?
+    // Nesse caso o pos-evento nunca vai chegar: quem extrai nao deve esperar
+    // por ele, e o instante pedido pode nem existir no buffer.
+    [[nodiscard]] virtual bool sourceStalled() const { return false; }
 };
 
 } // namespace ods::s4::application

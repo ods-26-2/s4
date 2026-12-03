@@ -1,10 +1,15 @@
 #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
+#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
 #include "s4/infrastructure/b3_bus/clip_payload.hpp"
-#include "s4/application/dtos/iso_time_utils.hpp"
 #include "s4/domain/value_objects/capture_window.hpp"
 #include "s4/domain/errors/domain_error.hpp"
 #include <nlohmann/json.hpp>
+#include <chrono>
 #include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <optional>
+#include <sstream>
 #ifdef _WIN32
 #include <rpc.h>
 #else
@@ -14,6 +19,14 @@
 namespace ods::s4::infrastructure {
 
 namespace {
+
+// Janelas padrao quando o comando nao traz o instante (comportamento anterior).
+constexpr double kClipPreSeconds = 5.0;
+constexpr double kClipPostSeconds = 5.0;
+constexpr double kSnapshotHalfSeconds = 0.5;
+// Teto da espera pelo fim da janela; com a fonte parada a espera sai antes.
+constexpr double kWaitTimeoutSeconds = 10.0;
+
 std::string gen_clip_id() {
 #ifdef _WIN32
     UUID uuid;
@@ -31,18 +44,95 @@ std::string gen_clip_id() {
     return std::string(buffer);
 #endif
 }
+
+void publish_reply(const std::shared_ptr<IEventTransport>& transport,
+                   const std::string& commandMessageId,
+                   const std::string& sessionId,
+                   const nlohmann::json& payload) {
+    if (!transport) return;
+    B3Envelope reply;
+    reply.messageType = "reply";
+    reply.messageId = generate_message_id();
+    reply.schema = "ods.s4.capture.reply";
+    reply.schemaVersion = "1.0";
+    reply.producer = "S4";
+    reply.publishedAt = now_iso8601_utc();
+    if (!sessionId.empty()) reply.sessionId = normalize_uuid(sessionId);
+    if (!commandMessageId.empty()) reply.correlationId = commandMessageId;
+    reply.payload = payload;
+    transport->publish("ods.s4.capture.reply", reply);
 }
+
+void publish_error(const std::shared_ptr<IEventTransport>& transport,
+                   const std::string& commandMessageId,
+                   const char* code,
+                   const std::string& message) {
+    // Sem message_id nao ha a quem correlacionar o erro.
+    if (commandMessageId.empty()) return;
+    publish_reply(transport, commandMessageId, {},
+                  {{"status", "ERROR"}, {"error", {{"code", code}, {"message", message}}}});
+}
+
+std::string describe_age(const std::string& publishedAt) {
+    const auto age = seconds_since(publishedAt);
+    if (!age) return "?";
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << *age << " s";
+    return out.str();
+}
+
+// Tudo o que a extracao precisa, copiado: o pedido roda na thread do
+// ExtractionWorker, depois que o handler ja voltou para o consumidor.
+struct CaptureJob {
+    std::shared_ptr<application::ExtractClipUseCase> extractClip;
+    std::shared_ptr<IEventTransport> transport;
+    domain::CaptureWindow window;
+    domain::MediaKind kind;
+    std::string clipId;
+    std::string eventId;
+    std::string outputPath;
+    std::string mediaDir;
+    std::string commandMessageId;
+    ClipEventContext context;
+
+    void operator()() const {
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            std::filesystem::create_directories(mediaDir);
+            // Sem event_id no comando o clipe e gravado SEM evento: o
+            // descritor (aqui e no clip.query.reply) traz event_id null.
+            const auto clip = extractClip->executeCaptureWindow(
+                eventId, window, outputPath, kWaitTimeoutSeconds, clipId, kind);
+            if (transport) transport->publish("ods.s4.clip", clip_event_envelope(clip, context));
+            std::cerr << "[S4] capture clip written: clip_id=" << clipId << " in "
+                      << std::fixed << std::setprecision(1)
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
+                      << " s" << std::endl;
+        } catch (const domain::OutOfBufferError& e) {
+            publish_error(transport, commandMessageId, domain::OutOfBufferError::kCode, e.what());
+        } catch (const domain::MediaBufferEmptyError& e) {
+            // Nenhum quadro na janela: o pedido nao pode ser atendido pelo buffer.
+            publish_error(transport, commandMessageId, domain::OutOfBufferError::kCode, e.what());
+        } catch (const std::exception& e) {
+            publish_error(transport, commandMessageId, "DISK_FULL", e.what());
+        }
+    }
+};
+
+} // namespace
 
 CaptureCommandHandler::CaptureCommandHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
                                              std::shared_ptr<domain::IMediaClipRepository> repository,
                                              std::shared_ptr<IEventTransport> transport,
                                              std::string sourceId,
-                                             std::string mediaDir)
+                                             std::string mediaDir,
+                                             std::shared_ptr<ExtractionWorker> worker)
     : m_extractClip(std::move(extractClip)),
       m_repository(std::move(repository)),
       m_transport(std::move(transport)),
       m_sourceId(std::move(sourceId)),
-      m_mediaDir(std::move(mediaDir)) {}
+      m_mediaDir(std::move(mediaDir)),
+      m_worker(std::move(worker)) {}
 
 void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelope& envelope) {
     (void)topic;
@@ -51,104 +141,83 @@ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelop
         const auto& p = envelope.payload;
         const std::string sourceId = p.value("source_id", m_sourceId);
         const std::string mediaType = p.value("media_type", "CLIP");
+        const bool snapshot = mediaType == "SNAPSHOT";
         std::string eventId;
         if (p.contains("event_id") && !p["event_id"].is_null()) eventId = p["event_id"].get<std::string>();
-        std::string clipId = gen_clip_id();
         std::string sessionId;
         if (envelope.sessionId) {
             sessionId = *envelope.sessionId;
         } else if (p.contains("session_id") && p["session_id"].is_string()) {
             sessionId = p["session_id"].get<std::string>();
         }
+        std::cerr << "[S4] capture.command " << envelope.messageId << " from " << envelope.producer
+                  << " (" << mediaType << "), " << describe_age(envelope.publishedAt)
+                  << " after published_at" << std::endl;
 
-        // Reply immediately
-        if (m_transport) {
-            B3Envelope reply;
-            reply.messageType = "reply";
-            reply.messageId = generate_message_id();
-            reply.schema = "ods.s4.capture.reply";
-            reply.schemaVersion = "1.0";
-            reply.producer = "S4";
-            reply.publishedAt = now_iso8601_utc();
-            if (!sessionId.empty()) reply.sessionId = normalize_uuid(sessionId);
-            if (envelope.messageId.size()) reply.correlationId = envelope.messageId;
-            nlohmann::json rp;
-            rp["status"] = "OK";
-            rp["clip_id"] = clipId;
-            reply.payload = rp;
-            m_transport->publish("ods.s4.capture.reply", reply);
+        const std::string clipId = gen_clip_id();
+        const nlohmann::json okPayload = {{"status", "OK"}, {"clip_id", clipId}};
+        if (!m_extractClip || !m_extractClip->supportsCaptureWindows() ||
+            !m_extractClip->captureBuffer()) {
+            publish_reply(m_transport, envelope.messageId, sessionId, okPayload);
+            return;
         }
+        const auto buffer = m_extractClip->captureBuffer();
 
-        if (!m_extractClip || !m_extractClip->supportsCaptureWindows()) return;
-        auto cb = m_extractClip->captureBuffer();
-        if (!cb) return;
-        if (sessionId.empty()) {
-            sessionId = cb->bufferStats().sessionId;
-        }
-        std::filesystem::create_directories(m_mediaDir);
-        std::string out = (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string();
-
+        // 6c: at (SNAPSHOT) e start_at/end_at (CLIP) dizem QUAL instante
+        // capturar. Antes eram ignorados e valia o quadro mais recente quando o
+        // comando chegava — a foto do A2 saiu 26 s depois da leitura do cracha.
+        std::optional<PlannedWindow> plan;
         try {
-            domain::Nanoseconds ts = cb->newestCaptureTsNs();
-            domain::CaptureWindow window = domain::CaptureWindow::around(ts, 0.5, 0.5);
-            if (!(mediaType == "SNAPSHOT")) {
-                window = domain::CaptureWindow::around(ts, 5.0, 5.0);
+            if (snapshot) {
+                plan = plan_window_around(*buffer, instant_field(p, "at"),
+                                          kSnapshotHalfSeconds, kSnapshotHalfSeconds);
+            } else {
+                const auto start = instant_field(p, "start_at");
+                const auto end = instant_field(p, "end_at");
+                plan = (start && end)
+                    ? plan_window_between(*buffer, *start, *end)
+                    : plan_window_around(*buffer, std::nullopt, kClipPreSeconds, kClipPostSeconds);
             }
-            auto clip = m_extractClip->executeCaptureWindow(
-                eventId.empty() ? clipId : eventId, window, out, 10.0, clipId,
-                mediaType == "SNAPSHOT" ? domain::MediaKind::Snapshot : domain::MediaKind::VideoClip);
-            B3Envelope outEnv;
-            outEnv.messageType = "event";
-            outEnv.messageId = generate_message_id();
-            outEnv.schema = "ods.s4.clip";
-            outEnv.schemaVersion = "1.0";
-            outEnv.producer = "S4";
-            outEnv.publishedAt = now_iso8601_utc();
-            outEnv.sourceId = sourceId;
-            outEnv.sessionId = normalize_uuid(sessionId);
-            // Captura manual: o correlation_id referencia o message_id do comando.
-            if (!envelope.messageId.empty()) outEnv.correlationId = envelope.messageId;
-            outEnv.capturedAt = envelope.capturedAt.value_or(
-                application::to_iso8601(clip.timeWindow().startTime()));
-            outEnv.sequence = next_sequence(outEnv.producer, *outEnv.sessionId);
-            nlohmann::json payload = clip_payload(clip);
-            payload["event_id"] = eventId.empty() ? nullptr : nlohmann::json(eventId);
-            outEnv.payload = payload;
-            if (m_transport) m_transport->publish("ods.s4.clip", outEnv);
         } catch (const domain::OutOfBufferError& e) {
-            if (m_transport && envelope.messageId.size()) {
-                B3Envelope replyErr;
-                replyErr.messageType = "reply";
-                replyErr.messageId = generate_message_id();
-                replyErr.schema = "ods.s4.capture.reply";
-                replyErr.schemaVersion = "1.0";
-                replyErr.producer = "S4";
-                replyErr.publishedAt = now_iso8601_utc();
-                replyErr.correlationId = envelope.messageId;
-                nlohmann::json rp;
-                rp["status"] = "ERROR";
-                rp["error"] = {{"code", "OUT_OF_BUFFER"}, {"message", e.what()}};
-                replyErr.payload = rp;
-                m_transport->publish("ods.s4.capture.reply", replyErr);
-            }
-        } catch (const std::exception& e) {
-            if (m_transport && envelope.messageId.size()) {
-                B3Envelope replyErr;
-                replyErr.messageType = "reply";
-                replyErr.messageId = generate_message_id();
-                replyErr.schema = "ods.s4.capture.reply";
-                replyErr.schemaVersion = "1.0";
-                replyErr.producer = "S4";
-                replyErr.publishedAt = now_iso8601_utc();
-                replyErr.correlationId = envelope.messageId;
-                nlohmann::json rp;
-                rp["status"] = "ERROR";
-                rp["error"] = {{"code", "DISK_FULL"}, {"message", e.what()}};
-                replyErr.payload = rp;
-                m_transport->publish("ods.s4.capture.reply", replyErr);
-            }
+            // Recusa na hora, numa resposta so, sem prometer um clip_id.
+            publish_error(m_transport, envelope.messageId, domain::OutOfBufferError::kCode, e.what());
+            return;
+        } catch (const domain::InvalidTimeWindowError& e) {
+            publish_error(m_transport, envelope.messageId, domain::OutOfBufferError::kCode,
+                          std::string("end_at must be after start_at: ") + e.what());
+            return;
         }
-    } catch (...) {
+        if (plan->anchoredAtNewestFrame) {
+            std::cerr << "[S4] capture.command " << envelope.messageId
+                      << ": video source stopped and the requested instant is not in the buffer;"
+                         " using the newest frames" << std::endl;
+        }
+
+        // 6c: { "status": "OK", "clip_id": ... } IMEDIATAMENTE; o descritor
+        // completo vem depois por ods.s4.clip.
+        publish_reply(m_transport, envelope.messageId, sessionId, okPayload);
+
+        if (sessionId.empty()) {
+            sessionId = buffer->bufferStats().sessionId;
+        }
+        CaptureJob job{
+            m_extractClip, m_transport, plan->window,
+            snapshot ? domain::MediaKind::Snapshot : domain::MediaKind::VideoClip,
+            clipId, eventId,
+            (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(),
+            m_mediaDir, envelope.messageId,
+            // Captura manual: o correlation_id referencia o message_id do comando.
+            ClipEventContext{sourceId, sessionId, envelope.messageId, envelope.capturedAt}};
+        if (!m_worker) {
+            job();
+        } else if (!m_worker->submit(job)) {
+            std::cerr << "[S4] capture queue full; command " << envelope.messageId
+                      << " dropped" << std::endl;
+            publish_error(m_transport, envelope.messageId, domain::OutOfBufferError::kCode,
+                          "capture queue is full; the requested window will leave the buffer before it can be served");
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[S4] capture.command handler failed: " << e.what() << std::endl;
     }
 }
 

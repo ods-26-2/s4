@@ -1,11 +1,16 @@
 #include "s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp"
+#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
 #include "s4/infrastructure/b3_bus/clip_payload.hpp"
 #include "s4/application/dtos/iso_time_utils.hpp"
 #include "s4/domain/value_objects/capture_window.hpp"
 #include "s4/domain/errors/domain_error.hpp"
 #include <nlohmann/json.hpp>
+#include <chrono>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #ifdef _WIN32
 #include <rpc.h>
 #else
@@ -32,18 +37,65 @@ std::string generate_clip_id_uuid() {
     return std::string(buffer);
 #endif
 }
+
+std::string seconds_text(double value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << value << " s";
+    return out.str();
 }
+
+// Tudo o que a extracao precisa, copiado: roda na thread do ExtractionWorker.
+struct S2CaptureJob {
+    std::shared_ptr<application::ExtractClipUseCase> extractClip;
+    std::shared_ptr<domain::IMediaClipRepository> repository;
+    std::shared_ptr<IEventTransport> transport;
+    domain::CaptureWindow window;
+    std::string eventId;
+    std::string clipId;
+    std::string outputPath;
+    std::string mediaDir;
+    double waitTimeoutSeconds;
+    ClipEventContext context;
+
+    void operator()() const {
+        // A fila e serial: se o mesmo evento entrou duas vezes antes de o
+        // primeiro clipe existir, a segunda vez para aqui.
+        if (!eventId.empty() && repository && !repository->findByEventId(eventId).empty()) {
+            std::cerr << "S2 event duplicate skipped: event_id=" << eventId << std::endl;
+            return;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            std::filesystem::create_directories(mediaDir);
+            const auto clip = extractClip->executeCaptureWindow(
+                eventId, window, outputPath, waitTimeoutSeconds, clipId);
+            std::cerr << "S2 event clip written: " << outputPath << " in "
+                      << seconds_text(std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - started).count())
+                      << std::endl;
+            if (transport) transport->publish("ods.s4.clip", clip_event_envelope(clip, context));
+            std::cerr << "S2 event clip published: clip_id=" << clip.clipId() << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "S2 event clip failed: event_id=" << eventId << ": " << e.what() << std::endl;
+        }
+    }
+};
+} // namespace
 
 S2EventHandler::S2EventHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
                                std::shared_ptr<domain::IMediaClipRepository> repository,
                                std::shared_ptr<IEventTransport> transport,
                                std::string sourceId,
-                               std::string mediaDir)
+                               std::string mediaDir,
+                               std::shared_ptr<ExtractionWorker> worker,
+                               S2CaptureOptions options)
     : m_extractClip(std::move(extractClip)),
       m_repository(std::move(repository)),
       m_transport(std::move(transport)),
       m_sourceId(std::move(sourceId)),
-      m_mediaDir(std::move(mediaDir)) {}
+      m_mediaDir(std::move(mediaDir)),
+      m_worker(std::move(worker)),
+      m_options(options) {}
 
 void S2EventHandler::operator()(const std::string& topic, const B3Envelope& envelope) {
     (void)topic;
@@ -64,8 +116,7 @@ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& enve
             std::cerr << "S2 event cannot be captured: no capture buffer" << std::endl;
             return;
         }
-        domain::Nanoseconds eventTs = cb->newestCaptureTsNs();
-        if (eventTs == 0) {
+        if (cb->newestCaptureTsNs() == 0) {
             std::cerr << "S2 event cannot be captured: buffer clock not started" << std::endl;
             return;
         }
@@ -75,45 +126,58 @@ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& enve
             std::cerr << "S2 event duplicate skipped: event_id=" << eventId << std::endl;
             return;
         }
-        std::cerr << "S2 event accepted: event_id=" << eventId
-                  << " capture_ts=" << eventTs << std::endl;
-        domain::CaptureWindow window = domain::CaptureWindow::around(eventTs, 5.0, 5.0);
-        std::string clipId = generate_clip_id_uuid();
-        std::filesystem::create_directories(m_mediaDir);
-        std::string out = (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string();
-        try {
-            auto clip = m_extractClip->executeCaptureWindow(
-                eventId.empty() ? clipId : eventId, window, out, 20.0, clipId);
-            std::cerr << "S2 event clip written: " << out << std::endl;
-            std::string sessionId;
-            if (envelope.sessionId) {
-                sessionId = *envelope.sessionId;
-            } else if (p.contains("session_id") && p["session_id"].is_string()) {
-                sessionId = p["session_id"].get<std::string>();
-            } else {
-                sessionId = cb->bufferStats().sessionId;
+
+        // O instante do evento: started_at do payload (6c) ou, na falta dele,
+        // o captured_at do envelope. Antes a janela era o quadro mais recente
+        // quando o evento CHEGAVA, qualquer que fosse a idade do evento.
+        std::optional<WallClock> instant = instant_field(p, "started_at");
+        if (!instant && envelope.capturedAt) {
+            instant = application::from_iso8601(*envelope.capturedAt);
+        }
+        if (instant) {
+            const double age = std::chrono::duration<double>(
+                std::chrono::system_clock::now() - *instant).count();
+            if (age > m_options.maxEventAgeSeconds) {
+                std::cerr << "S2 event too old for the buffer, skipped: event_id=" << eventId
+                          << " age=" << seconds_text(age) << std::endl;
+                return;
             }
-            B3Envelope outEnv;
-            outEnv.messageType = "event";
-            outEnv.messageId = generate_message_id();
-            outEnv.schema = "ods.s4.clip";
-            outEnv.schemaVersion = "1.0";
-            outEnv.producer = "S4";
-            outEnv.publishedAt = now_iso8601_utc();
-            outEnv.sessionId = normalize_uuid(sessionId);
-            if (envelope.sourceId) outEnv.sourceId = envelope.sourceId; else outEnv.sourceId = m_sourceId;
+        }
+
+        std::optional<PlannedWindow> plan;
+        try {
+            plan = plan_window_around(*cb, instant, m_options.preSeconds, m_options.postSeconds);
+        } catch (const domain::OutOfBufferError& e) {
+            std::cerr << "S2 event out of buffer, skipped: event_id=" << eventId << ": "
+                      << e.what() << std::endl;
+            return;
+        }
+        std::cerr << "S2 event accepted: event_id=" << eventId
+                  << " capture_ts=" << (plan->window.startNs() + plan->window.endNs()) / 2
+                  << (plan->anchoredAtNewestFrame
+                          ? " (video source stopped; using the newest frames)" : "")
+                  << std::endl;
+
+        std::string sessionId;
+        if (envelope.sessionId) {
+            sessionId = *envelope.sessionId;
+        } else if (p.contains("session_id") && p["session_id"].is_string()) {
+            sessionId = p["session_id"].get<std::string>();
+        } else {
+            sessionId = cb->bufferStats().sessionId;
+        }
+        const std::string clipId = generate_clip_id_uuid();
+        S2CaptureJob job{
+            m_extractClip, m_repository, m_transport, plan->window, eventId, clipId,
+            (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(),
+            m_mediaDir, m_options.waitTimeoutSeconds,
             // Captura automatica: o correlation_id referencia o event_id.
-            outEnv.correlationId = eventId.empty() ? envelope.messageId : eventId;
-            outEnv.capturedAt = envelope.capturedAt.value_or(
-                application::to_iso8601(clip.timeWindow().startTime()));
-            outEnv.sequence = next_sequence(outEnv.producer, *outEnv.sessionId);
-            nlohmann::json payload = clip_payload(clip);
-            payload["event_id"] = eventId.empty() ? nullptr : nlohmann::json(eventId);
-            outEnv.payload = payload;
-            if (m_transport) m_transport->publish("ods.s4.clip", outEnv);
-            std::cerr << "S2 event clip published: clip_id=" << clip.clipId() << std::endl;
-        } catch (const std::exception& e) {
-            std::cerr << "S2 event clip failed: " << e.what() << std::endl;
+            ClipEventContext{envelope.sourceId.value_or(m_sourceId), sessionId,
+                             eventId.empty() ? envelope.messageId : eventId, envelope.capturedAt}};
+        if (!m_worker) {
+            job();
+        } else if (!m_worker->submit(job)) {
+            std::cerr << "S2 event dropped, capture queue full: event_id=" << eventId << std::endl;
         }
     } catch (const std::exception& e) {
         std::cerr << "S2 event handler failed: " << e.what() << std::endl;

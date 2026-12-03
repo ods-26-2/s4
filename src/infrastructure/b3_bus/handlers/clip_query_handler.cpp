@@ -1,7 +1,11 @@
 #include "s4/infrastructure/b3_bus/handlers/clip_query_handler.hpp"
+#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
 #include "s4/infrastructure/b3_bus/clip_payload.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
 
 namespace ods::s4::infrastructure {
 
@@ -14,8 +18,14 @@ void ClipQueryHandler::operator()(const std::string& topic, const B3Envelope& en
     if (envelope.messageType != "query") return;
     try {
         const auto& p = envelope.payload;
-        bool hasClipId = p.contains("clip_id") && !p["clip_id"].is_null();
-        bool hasEventId = p.contains("event_id") && !p["event_id"].is_null();
+        // String vazia conta como ausente: capturas sem evento sao gravadas
+        // com event_id vazio, e {"event_id": ""} as listaria todas.
+        const auto informed = [&p](const char* key) {
+            return p.contains(key) && !p[key].is_null() &&
+                   !(p[key].is_string() && p[key].get<std::string>().empty());
+        };
+        bool hasClipId = informed("clip_id");
+        bool hasEventId = informed("event_id");
         if (!hasClipId && !hasEventId) {
             if (m_transport && envelope.messageId.size()) {
                 B3Envelope replyErr;
@@ -65,6 +75,17 @@ void ClipQueryHandler::operator()(const std::string& topic, const B3Envelope& en
             reply.payload = rp;
             m_transport->publish("ods.s4.clip.query.reply", reply);
         }
+        // Diagnostico: o tempo desde o published_at e o quanto a consulta
+        // esperou ate ser atendida. Valores altos = fila no consumidor.
+        const auto age = seconds_since(envelope.publishedAt);
+        std::ostringstream ageText;
+        if (age) ageText << std::fixed << std::setprecision(2) << *age << " s";
+        else ageText << "?";
+        std::cerr << "[S4] clip.query " << envelope.messageId << " from " << envelope.producer
+                  << ": " << (hasClipId ? "clip_id=" + p["clip_id"].get<std::string>()
+                                        : "event_id=" + p["event_id"].get<std::string>())
+                  << " -> " << clips.size() << " clip(s), answered " << ageText.str()
+                  << " after published_at" << std::endl;
     } catch (const std::exception& e) {
         if (m_transport && envelope.messageId.size()) {
             B3Envelope replyErr;

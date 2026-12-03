@@ -1,0 +1,2292 @@
+diff --git a/docs/S4.4-demo-replay-e2e.md b/docs/S4.4-demo-replay-e2e.md
+index e1e438a..bb6811e 100644
+--- a/docs/S4.4-demo-replay-e2e.md
++++ b/docs/S4.4-demo-replay-e2e.md
+@@ -187,7 +187,8 @@ curl -s -X POST http://127.0.0.1:18084/api/v1/events \
+ 
+ ```json
+ {
+-  "clip_id": "clip-2f1a…",
++  "clip_id": "2f1a…",
++  "event_id": "evt-demo-1",
+   "file_uri": "/tmp/demo-media/evt-demo-1.mp4",
+   "start_time": "2026-09-28T18:36:01.553Z",
+   "end_time": "2026-09-28T18:36:02.553Z",
+@@ -200,6 +201,10 @@ curl -s -X POST http://127.0.0.1:18084/api/v1/events \
+ ```
+ 
+ `start_time`/`end_time` em ISO 8601, com 1,5 s de diferença — a janela pedida.
++`event_id` é o do pedido; numa captura sem evento (`ods.s4.capture.command`
++sem `event_id`) ele sai `null`, como no payload de `ods.s4.clip`. Com o Kafka
++ligado, o clipe criado por esta rota também é publicado em `ods.s4.clip`
++(`correlation_id` = `event_id`), como todo clipe concluído pela 6c.
+ 
+ ### Passo 4 — provar que o artefato é um MP4 de verdade
+ 
+diff --git a/include/s4/application/dtos/clip_descriptor_dto.hpp b/include/s4/application/dtos/clip_descriptor_dto.hpp
+index ec1ccc5..d2ee044 100644
+--- a/include/s4/application/dtos/clip_descriptor_dto.hpp
++++ b/include/s4/application/dtos/clip_descriptor_dto.hpp
+@@ -13,6 +13,7 @@ struct PointOfInterestDTO {
+ 
+ struct ClipDescriptorDTO {
+     std::string clipId;
++    std::string eventId;             // vazio quando a captura nao tem evento (sai null no JSON)
+     std::string fileUri;
+     std::string startTimeIso;
+     std::string endTimeIso;
+diff --git a/include/s4/application/dtos/iso_time_utils.hpp b/include/s4/application/dtos/iso_time_utils.hpp
+index 026dad1..ee1b347 100644
+--- a/include/s4/application/dtos/iso_time_utils.hpp
++++ b/include/s4/application/dtos/iso_time_utils.hpp
+@@ -1,8 +1,11 @@
+ #pragma once
+ 
++#include <cctype>
+ #include <chrono>
++#include <cstdio>
+ #include <ctime>
+ #include <iomanip>
++#include <optional>
+ #include <sstream>
+ #include <string>
+ 
+@@ -26,4 +29,69 @@ inline std::string to_iso8601(std::chrono::system_clock::time_point timestamp) {
+     return out.str();
+ }
+ 
++// O caminho inverso, para os instantes que chegam pelo barramento (started_at
++// do S2, at/start_at/end_at dos comandos). Aceita "AAAA-MM-DDTHH:MM:SS",
++// fracao de segundo opcional (ate nanossegundos) e fuso "Z" ou "+HH:MM" /
++// "-HH:MM". Qualquer outra coisa devolve nullopt: quem chama decide o que
++// fazer com um instante ilegivel, em vez de receber um horario inventado.
++inline std::optional<std::chrono::system_clock::time_point> from_iso8601(const std::string& text) {
++    using namespace std::chrono;
++
++    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, consumed = 0;
++    if (std::sscanf(text.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d%n",
++                    &year, &month, &day, &hour, &minute, &second, &consumed) != 6 ||
++        consumed != 19 || month < 1 || month > 12 || day < 1 || day > 31 ||
++        hour > 23 || minute > 59 || second > 60) {
++        return std::nullopt;
++    }
++
++    std::size_t pos = 19;
++    long long fractionNs = 0;
++    if (pos < text.size() && text[pos] == '.') {
++        ++pos;
++        long long scale = 100000000LL;
++        const std::size_t digitsStart = pos;
++        while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
++            fractionNs += (text[pos] - '0') * scale;
++            scale /= 10;
++            ++pos;
++        }
++        if (pos == digitsStart) {
++            return std::nullopt;
++        }
++    }
++
++    long long offsetSeconds = 0;
++    if (pos < text.size() && (text[pos] == 'Z' || text[pos] == 'z') && pos + 1 == text.size()) {
++        // UTC
++    } else if (pos + 6 == text.size() && (text[pos] == '+' || text[pos] == '-') &&
++               text[pos + 3] == ':') {
++        int offHour = 0, offMinute = 0;
++        if (std::sscanf(text.c_str() + pos + 1, "%2d:%2d", &offHour, &offMinute) != 2) {
++            return std::nullopt;
++        }
++        offsetSeconds = (offHour * 3600LL + offMinute * 60LL) * (text[pos] == '+' ? 1 : -1);
++    } else {
++        return std::nullopt;
++    }
++
++    std::tm tm{};
++    tm.tm_year = year - 1900;
++    tm.tm_mon = month - 1;
++    tm.tm_mday = day;
++    tm.tm_hour = hour;
++    tm.tm_min = minute;
++    tm.tm_sec = second;
++#if defined(_WIN32)
++    const std::time_t utc = _mkgmtime(&tm);
++#else
++    const std::time_t utc = timegm(&tm);
++#endif
++    if (utc == static_cast<std::time_t>(-1)) {
++        return std::nullopt;
++    }
++    return system_clock::time_point(duration_cast<system_clock::duration>(
++        seconds(static_cast<long long>(utc) - offsetSeconds) + nanoseconds(fractionNs)));
++}
++
+ } // namespace ods::s4::application
+\ No newline at end of file
+diff --git a/include/s4/application/ring_buffer_config.hpp b/include/s4/application/ring_buffer_config.hpp
+index cf2e698..a532796 100644
+--- a/include/s4/application/ring_buffer_config.hpp
++++ b/include/s4/application/ring_buffer_config.hpp
+@@ -37,6 +37,10 @@ struct RingBufferConfig {
+     // instante mais recente do buffer e recusada com OUT_OF_BUFFER, em vez de
+     // prender o chamador esperando. Mantido <= o teto de espera da API REST.
+     double maxPostSeconds{10.0};
++    // Sem quadro novo por mais que isto, a fonte e considerada PARADA (replay
++    // que chegou ao fim, camera que caiu): ninguem vai trazer o pos-evento, e
++    // esperar por ele so prenderia quem pediu o clipe ate o timeout.
++    double stalledSourceSeconds{2.0};
+     // O que as regras da build exigem do buffer (item 5 do S4.1). Ausente = a
+     // build nao declarou as regras e a fachada nao tem como validar; presente,
+     // a fachada recusa subir com uma janela menor que a exigida.
+diff --git a/include/s4/application/services/capture_buffer_reader.hpp b/include/s4/application/services/capture_buffer_reader.hpp
+index d09e074..dc04edf 100644
+--- a/include/s4/application/services/capture_buffer_reader.hpp
++++ b/include/s4/application/services/capture_buffer_reader.hpp
+@@ -57,6 +57,26 @@ public:
+     [[nodiscard]] virtual std::chrono::system_clock::time_point toWallClock(
+         domain::Nanoseconds captureTsNs
+     ) const = 0;
++
++    // O caminho inverso: o instante de um evento do S2 (started_at) ou de um
++    // comando (at, start_at, end_at) chega em relogio de parede e precisa
++    // virar capture_ts para a janela cair no instante certo. A traducao do
++    // componente e linear (uma ancora + soma), entao o padrao inverte
++    // toWallClock em torno do quadro mais recente; o buffer real sobrescreve
++    // com a propria ancora.
++    [[nodiscard]] virtual domain::Nanoseconds toCaptureTsNs(
++        std::chrono::system_clock::time_point wallClock
++    ) const {
++        const domain::Nanoseconds newest = newestCaptureTsNs();
++        return newest + static_cast<domain::Nanoseconds>(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                wallClock - toWallClock(newest)).count());
++    }
++
++    // A fonte parou de entregar quadros (replay que terminou, camera caida)?
++    // Nesse caso o pos-evento nunca vai chegar: quem extrai nao deve esperar
++    // por ele, e o instante pedido pode nem existir no buffer.
++    [[nodiscard]] virtual bool sourceStalled() const { return false; }
+ };
+ 
+ } // namespace ods::s4::application
+diff --git a/include/s4/infrastructure/b3_bus/clip_payload.hpp b/include/s4/infrastructure/b3_bus/clip_payload.hpp
+index f501625..2701c1d 100644
+--- a/include/s4/infrastructure/b3_bus/clip_payload.hpp
++++ b/include/s4/infrastructure/b3_bus/clip_payload.hpp
+@@ -1,8 +1,12 @@
+ #pragma once
+ 
++#include <optional>
++#include <string>
++
+ #include <nlohmann/json.hpp>
+ 
+ #include "s4/domain/entities/media_clip.hpp"
++#include "s4/infrastructure/b3_bus/envelope.hpp"
+ 
+ namespace ods::s4::infrastructure {
+ 
+@@ -18,4 +22,18 @@ nlohmann::json clip_payload(const domain::MediaClip& clip);
+ // caminho local do NVMe.
+ std::string clip_media_uri(const domain::MediaClip& clip);
+ 
++// O que muda de um caminho de captura para outro no envelope de ods.s4.clip.
++struct ClipEventContext {
++    std::string sourceId;                     // camera do clipe
++    std::string sessionId;                    // normalizado para UUID no envelope
++    std::optional<std::string> correlationId; // event_id, ou message_id do comando
++    std::optional<std::string> capturedAt;    // padrao: inicio da janela gravada
++};
++
++// Envelope completo de ods.s4.clip (perfil EV-SERVICO da 6c). Os tres caminhos
++// que concluem um clipe — evento do S2, ods.s4.capture.command e a rota HTTP —
++// publicam por aqui, para que o descritor anunciado seja sempre o mesmo,
++// inclusive o event_id (null quando a captura nao tem evento).
++B3Envelope clip_event_envelope(const domain::MediaClip& clip, const ClipEventContext& context);
++
+ } // namespace ods::s4::infrastructure
+diff --git a/include/s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp b/include/s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp
+index 1261d11..d02e95e 100644
+--- a/include/s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp
++++ b/include/s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp
+@@ -2,18 +2,26 @@
+ 
+ #include <memory>
+ #include "s4/infrastructure/b3_bus/event_transport.hpp"
++#include "s4/infrastructure/b3_bus/extraction_worker.hpp"
+ #include "s4/application/use_cases/extract_clip.hpp"
+ #include "s4/domain/repositories/media_clip_repository.hpp"
+ 
+ namespace ods::s4::infrastructure {
+ 
++// ods.s4.capture.command -> ods.s4.capture.reply (na hora) + ods.s4.clip.
++//
++// Na thread do consumidor so acontece o que e rapido: decidir a janela (at,
++// start_at/end_at), recusar o que o buffer nao cobre e responder o clip_id.
++// A extracao, que espera o fim da janela, vai para o ExtractionWorker; sem
++// worker (testes), roda ali mesmo.
+ class CaptureCommandHandler {
+ public:
+     CaptureCommandHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
+                           std::shared_ptr<domain::IMediaClipRepository> repository,
+                           std::shared_ptr<IEventTransport> transport,
+                           std::string sourceId,
+-                          std::string mediaDir);
++                          std::string mediaDir,
++                          std::shared_ptr<ExtractionWorker> worker = nullptr);
+     void operator()(const std::string& topic, const B3Envelope& envelope);
+ 
+ private:
+@@ -22,6 +30,7 @@ private:
+     std::shared_ptr<IEventTransport> m_transport;
+     std::string m_sourceId;
+     std::string m_mediaDir;
++    std::shared_ptr<ExtractionWorker> m_worker;
+ };
+ 
+ } // namespace ods::s4::infrastructure
+diff --git a/include/s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp b/include/s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp
+index 327fed4..e0eaa4b 100644
+--- a/include/s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp
++++ b/include/s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp
+@@ -2,18 +2,38 @@
+ 
+ #include <memory>
+ #include "s4/infrastructure/b3_bus/event_transport.hpp"
++#include "s4/infrastructure/b3_bus/extraction_worker.hpp"
+ #include "s4/application/use_cases/extract_clip.hpp"
+ #include "s4/domain/repositories/media_clip_repository.hpp"
+ 
+ namespace ods::s4::infrastructure {
+ 
++struct S2CaptureOptions {
++    // Pre-rolagem e pos-evento em torno do instante do evento (started_at).
++    double preSeconds{5.0};
++    double postSeconds{5.0};
++    // Teto da espera pelo pos-evento; com a fonte parada a espera sai antes.
++    double waitTimeoutSeconds{20.0};
++    // Evento mais velho que isto nao vira clipe: o video dele ja saiu do
++    // buffer. E o que impede o S4 de reprocessar o historico do topico (o
++    // consumidor comeca em "earliest") gravando clipes do instante errado.
++    double maxEventAgeSeconds{60.0};
++};
++
++// ods.s2.event (CONFIRMED/UNCERTAIN em STARTED) -> ods.s4.clip.
++//
++// Na thread do consumidor so acontece o que e rapido: filtrar, deduplicar,
++// descartar evento velho ou fora do buffer e decidir a janela no instante do
++// evento. A extracao vai para o ExtractionWorker; sem worker (testes), roda ali.
+ class S2EventHandler {
+ public:
+     S2EventHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
+                    std::shared_ptr<domain::IMediaClipRepository> repository,
+                    std::shared_ptr<IEventTransport> transport,
+                    std::string sourceId,
+-                   std::string mediaDir);
++                   std::string mediaDir,
++                   std::shared_ptr<ExtractionWorker> worker = nullptr,
++                   S2CaptureOptions options = {});
+     void operator()(const std::string& topic, const B3Envelope& envelope);
+ 
+ private:
+@@ -22,6 +42,8 @@ private:
+     std::shared_ptr<IEventTransport> m_transport;
+     std::string m_sourceId;
+     std::string m_mediaDir;
++    std::shared_ptr<ExtractionWorker> m_worker;
++    S2CaptureOptions m_options;
+ };
+ 
+ } // namespace ods::s4::infrastructure
+diff --git a/include/s4/infrastructure/gstreamer/ring_buffer_ram_facade.hpp b/include/s4/infrastructure/gstreamer/ring_buffer_ram_facade.hpp
+index 502243b..b72e4c2 100644
+--- a/include/s4/infrastructure/gstreamer/ring_buffer_ram_facade.hpp
++++ b/include/s4/infrastructure/gstreamer/ring_buffer_ram_facade.hpp
+@@ -1,10 +1,12 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -141,7 +143,11 @@ public:
+     // 6c vira capture_ts sem ajuste.
+     [[nodiscard]] domain::Nanoseconds toCaptureTsNs(
+         std::chrono::system_clock::time_point wallClock
+-    ) const;
++    ) const override;
++
++    // Fonte parada: ja entregou quadros nesta sessao, mas nenhum ha mais de
++    // config.stalledSourceSeconds (replay que terminou, camera que caiu).
++    [[nodiscard]] bool sourceStalled() const override;
+ 
+     [[nodiscard]] domain::CaptureTimeBase timeBase() const { return m_clock.timeBase(); }
+ 
+@@ -181,6 +187,7 @@ private:
+     void onFrame(const domain::CapturedFrame& frame);
+     void ingest(const domain::CapturedFrame& frame);
+     [[nodiscard]] bool hasReached(domain::Nanoseconds targetTsNs) const;
++    [[nodiscard]] bool isStalledLocked() const;
+     void rejectIfDepthInsufficient() const;
+     void rejectIfOutOfBuffer(const domain::CaptureWindow& window) const;
+ 
+@@ -202,6 +209,9 @@ private:
+     // extracao que dormiu numa sessao e acordou em outra nao tem mais o "antes".
+     std::uint64_t m_sessionGeneration{0};
+     std::string m_announcedSessionId;
++    // Protegido por m_mutex: quando o ultimo quadro foi aceito (relogio
++    // monotonico local, nao o de captura). Vazio ate o primeiro quadro.
++    std::optional<std::chrono::steady_clock::time_point> m_lastFrameAt;
+ };
+ 
+ } // namespace ods::s4::infrastructure
+diff --git a/include/s4/presentation/http/clip_descriptor_http_server.hpp b/include/s4/presentation/http/clip_descriptor_http_server.hpp
+index 50df52b..978a9ad 100644
+--- a/include/s4/presentation/http/clip_descriptor_http_server.hpp
++++ b/include/s4/presentation/http/clip_descriptor_http_server.hpp
+@@ -1,9 +1,11 @@
+ #pragma once
+ 
++#include <functional>
+ #include <memory>
+ #include <string>
+ 
+ #include "s4/application/use_cases/extract_clip.hpp"
++#include "s4/domain/entities/media_clip.hpp"
+ #include "s4/domain/repositories/media_clip_repository.hpp"
+ 
+ namespace ods::s4::presentation {
+@@ -17,6 +19,13 @@ public:
+     );
+     ~ClipDescriptorHttpServer();
+ 
++    // Chamado depois que POST /api/v1/events grava um clipe. O main liga isto
++    // ao barramento para publicar ods.s4.clip (a 6c publica todo clipe
++    // concluido); o servidor HTTP nao conhece o Kafka. Uma falha aqui nao
++    // desfaz o clipe nem muda a resposta HTTP. Configure antes de start().
++    using ClipCreatedHandler = std::function<void(const domain::MediaClip&)>;
++    void setOnClipCreated(ClipCreatedHandler handler);
++
+     [[nodiscard]] bool bind(int port);
+     [[nodiscard]] bool start();
+     void stop();
+diff --git a/src/application/use_cases/purge_media.cpp b/src/application/use_cases/purge_media.cpp
+index 4581988..a5ddeb9 100644
+--- a/src/application/use_cases/purge_media.cpp
++++ b/src/application/use_cases/purge_media.cpp
+@@ -106,6 +106,8 @@ bool PurgeMediaUseCase::isFileHeldByClipOutside(
+     const std::vector<domain::PurgeCandidate>& candidates,
+     const domain::MediaClip& clip
+ ) const {
++    // Sem evento o arquivo e nomeado pelo clip_id: ninguem mais o divide.
++    if (clip.eventId().empty()) return false;
+     for (const auto& sibling : m_repository->findByEventId(clip.eventId())) {
+         if (!sibling.isRetained() || sibling.filePath() != clip.filePath()) continue;
+         const bool isCandidate = std::any_of(candidates.begin(), candidates.end(),
+@@ -188,6 +190,7 @@ domain::FileOutcome PurgeMediaUseCase::releaseFile(const domain::MediaClip& clip
+ // dois clipes apontando para UM arquivo. Apagar pelo clipe antigo destruiria a
+ // midia do novo — que pode estar travado para auditoria.
+ bool PurgeMediaUseCase::isFileSharedWithRetainedClip(const domain::MediaClip& clip) const {
++    if (clip.eventId().empty()) return false;
+     for (const auto& sibling : m_repository->findByEventId(clip.eventId())) {
+         const bool isOtherClip = sibling.clipId() != clip.clipId();
+         if (isOtherClip && sibling.isRetained() && sibling.filePath() == clip.filePath()) {
+diff --git a/src/infrastructure/b3_bus/clip_payload.cpp b/src/infrastructure/b3_bus/clip_payload.cpp
+index baa0e62..fd219c6 100644
+--- a/src/infrastructure/b3_bus/clip_payload.cpp
++++ b/src/infrastructure/b3_bus/clip_payload.cpp
+@@ -31,4 +31,24 @@ nlohmann::json clip_payload(const domain::MediaClip& clip) {
+     return payload;
+ }
+ 
++B3Envelope clip_event_envelope(const domain::MediaClip& clip, const ClipEventContext& context) {
++    B3Envelope envelope;
++    envelope.messageType = "event";
++    envelope.messageId = generate_message_id();
++    envelope.schema = "ods.s4.clip";
++    envelope.schemaVersion = "1.0";
++    envelope.producer = "S4";
++    envelope.publishedAt = now_iso8601_utc();
++    envelope.sourceId = context.sourceId;
++    envelope.sessionId = normalize_uuid(context.sessionId);
++    if (context.correlationId && !context.correlationId->empty()) {
++        envelope.correlationId = *context.correlationId;
++    }
++    envelope.capturedAt = context.capturedAt.value_or(
++        application::to_iso8601(clip.timeWindow().startTime()));
++    envelope.sequence = next_sequence(envelope.producer, *envelope.sessionId);
++    envelope.payload = clip_payload(clip);
++    return envelope;
++}
++
+ } // namespace ods::s4::infrastructure
+diff --git a/src/infrastructure/b3_bus/handlers/capture_command_handler.cpp b/src/infrastructure/b3_bus/handlers/capture_command_handler.cpp
+index 73505ec..ea30ca3 100644
+--- a/src/infrastructure/b3_bus/handlers/capture_command_handler.cpp
++++ b/src/infrastructure/b3_bus/handlers/capture_command_handler.cpp
+@@ -1,10 +1,15 @@
+ #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
++#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
+ #include "s4/infrastructure/b3_bus/clip_payload.hpp"
+-#include "s4/application/dtos/iso_time_utils.hpp"
+ #include "s4/domain/value_objects/capture_window.hpp"
+ #include "s4/domain/errors/domain_error.hpp"
+ #include <nlohmann/json.hpp>
++#include <chrono>
+ #include <filesystem>
++#include <iomanip>
++#include <iostream>
++#include <optional>
++#include <sstream>
+ #ifdef _WIN32
+ #include <rpc.h>
+ #else
+@@ -14,6 +19,14 @@
+ namespace ods::s4::infrastructure {
+ 
+ namespace {
++
++// Janelas padrao quando o comando nao traz o instante (comportamento anterior).
++constexpr double kClipPreSeconds = 5.0;
++constexpr double kClipPostSeconds = 5.0;
++constexpr double kSnapshotHalfSeconds = 0.5;
++// Teto da espera pelo fim da janela; com a fonte parada a espera sai antes.
++constexpr double kWaitTimeoutSeconds = 10.0;
++
+ std::string gen_clip_id() {
+ #ifdef _WIN32
+     UUID uuid;
+@@ -31,18 +44,95 @@ std::string gen_clip_id() {
+     return std::string(buffer);
+ #endif
+ }
++
++void publish_reply(const std::shared_ptr<IEventTransport>& transport,
++                   const std::string& commandMessageId,
++                   const std::string& sessionId,
++                   const nlohmann::json& payload) {
++    if (!transport) return;
++    B3Envelope reply;
++    reply.messageType = "reply";
++    reply.messageId = generate_message_id();
++    reply.schema = "ods.s4.capture.reply";
++    reply.schemaVersion = "1.0";
++    reply.producer = "S4";
++    reply.publishedAt = now_iso8601_utc();
++    if (!sessionId.empty()) reply.sessionId = normalize_uuid(sessionId);
++    if (!commandMessageId.empty()) reply.correlationId = commandMessageId;
++    reply.payload = payload;
++    transport->publish("ods.s4.capture.reply", reply);
++}
++
++void publish_error(const std::shared_ptr<IEventTransport>& transport,
++                   const std::string& commandMessageId,
++                   const char* code,
++                   const std::string& message) {
++    // Sem message_id nao ha a quem correlacionar o erro.
++    if (commandMessageId.empty()) return;
++    publish_reply(transport, commandMessageId, {},
++                  {{"status", "ERROR"}, {"error", {{"code", code}, {"message", message}}}});
++}
++
++std::string describe_age(const std::string& publishedAt) {
++    const auto age = seconds_since(publishedAt);
++    if (!age) return "?";
++    std::ostringstream out;
++    out << std::fixed << std::setprecision(1) << *age << " s";
++    return out.str();
+ }
+ 
++// Tudo o que a extracao precisa, copiado: o pedido roda na thread do
++// ExtractionWorker, depois que o handler ja voltou para o consumidor.
++struct CaptureJob {
++    std::shared_ptr<application::ExtractClipUseCase> extractClip;
++    std::shared_ptr<IEventTransport> transport;
++    domain::CaptureWindow window;
++    domain::MediaKind kind;
++    std::string clipId;
++    std::string eventId;
++    std::string outputPath;
++    std::string mediaDir;
++    std::string commandMessageId;
++    ClipEventContext context;
++
++    void operator()() const {
++        const auto started = std::chrono::steady_clock::now();
++        try {
++            std::filesystem::create_directories(mediaDir);
++            // Sem event_id no comando o clipe e gravado SEM evento: o
++            // descritor (aqui e no clip.query.reply) traz event_id null.
++            const auto clip = extractClip->executeCaptureWindow(
++                eventId, window, outputPath, kWaitTimeoutSeconds, clipId, kind);
++            if (transport) transport->publish("ods.s4.clip", clip_event_envelope(clip, context));
++            std::cerr << "[S4] capture clip written: clip_id=" << clipId << " in "
++                      << std::fixed << std::setprecision(1)
++                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
++                      << " s" << std::endl;
++        } catch (const domain::OutOfBufferError& e) {
++            publish_error(transport, commandMessageId, domain::OutOfBufferError::kCode, e.what());
++        } catch (const domain::MediaBufferEmptyError& e) {
++            // Nenhum quadro na janela: o pedido nao pode ser atendido pelo buffer.
++            publish_error(transport, commandMessageId, domain::OutOfBufferError::kCode, e.what());
++        } catch (const std::exception& e) {
++            publish_error(transport, commandMessageId, "DISK_FULL", e.what());
++        }
++    }
++};
++
++} // namespace
++
+ CaptureCommandHandler::CaptureCommandHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
+                                              std::shared_ptr<domain::IMediaClipRepository> repository,
+                                              std::shared_ptr<IEventTransport> transport,
+                                              std::string sourceId,
+-                                             std::string mediaDir)
++                                             std::string mediaDir,
++                                             std::shared_ptr<ExtractionWorker> worker)
+     : m_extractClip(std::move(extractClip)),
+       m_repository(std::move(repository)),
+       m_transport(std::move(transport)),
+       m_sourceId(std::move(sourceId)),
+-      m_mediaDir(std::move(mediaDir)) {}
++      m_mediaDir(std::move(mediaDir)),
++      m_worker(std::move(worker)) {}
+ 
+ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelope& envelope) {
+     (void)topic;
+@@ -51,104 +141,83 @@ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelop
+         const auto& p = envelope.payload;
+         const std::string sourceId = p.value("source_id", m_sourceId);
+         const std::string mediaType = p.value("media_type", "CLIP");
++        const bool snapshot = mediaType == "SNAPSHOT";
+         std::string eventId;
+         if (p.contains("event_id") && !p["event_id"].is_null()) eventId = p["event_id"].get<std::string>();
+-        std::string clipId = gen_clip_id();
+         std::string sessionId;
+         if (envelope.sessionId) {
+             sessionId = *envelope.sessionId;
+         } else if (p.contains("session_id") && p["session_id"].is_string()) {
+             sessionId = p["session_id"].get<std::string>();
+         }
++        std::cerr << "[S4] capture.command " << envelope.messageId << " from " << envelope.producer
++                  << " (" << mediaType << "), " << describe_age(envelope.publishedAt)
++                  << " after published_at" << std::endl;
+ 
+-        // Reply immediately
+-        if (m_transport) {
+-            B3Envelope reply;
+-            reply.messageType = "reply";
+-            reply.messageId = generate_message_id();
+-            reply.schema = "ods.s4.capture.reply";
+-            reply.schemaVersion = "1.0";
+-            reply.producer = "S4";
+-            reply.publishedAt = now_iso8601_utc();
+-            if (!sessionId.empty()) reply.sessionId = normalize_uuid(sessionId);
+-            if (envelope.messageId.size()) reply.correlationId = envelope.messageId;
+-            nlohmann::json rp;
+-            rp["status"] = "OK";
+-            rp["clip_id"] = clipId;
+-            reply.payload = rp;
+-            m_transport->publish("ods.s4.capture.reply", reply);
++        const std::string clipId = gen_clip_id();
++        const nlohmann::json okPayload = {{"status", "OK"}, {"clip_id", clipId}};
++        if (!m_extractClip || !m_extractClip->supportsCaptureWindows() ||
++            !m_extractClip->captureBuffer()) {
++            publish_reply(m_transport, envelope.messageId, sessionId, okPayload);
++            return;
+         }
++        const auto buffer = m_extractClip->captureBuffer();
+ 
+-        if (!m_extractClip || !m_extractClip->supportsCaptureWindows()) return;
+-        auto cb = m_extractClip->captureBuffer();
+-        if (!cb) return;
+-        if (sessionId.empty()) {
+-            sessionId = cb->bufferStats().sessionId;
+-        }
+-        std::filesystem::create_directories(m_mediaDir);
+-        std::string out = (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string();
+-
++        // 6c: at (SNAPSHOT) e start_at/end_at (CLIP) dizem QUAL instante
++        // capturar. Antes eram ignorados e valia o quadro mais recente quando o
++        // comando chegava — a foto do A2 saiu 26 s depois da leitura do cracha.
++        std::optional<PlannedWindow> plan;
+         try {
+-            domain::Nanoseconds ts = cb->newestCaptureTsNs();
+-            domain::CaptureWindow window = domain::CaptureWindow::around(ts, 0.5, 0.5);
+-            if (!(mediaType == "SNAPSHOT")) {
+-                window = domain::CaptureWindow::around(ts, 5.0, 5.0);
++            if (snapshot) {
++                plan = plan_window_around(*buffer, instant_field(p, "at"),
++                                          kSnapshotHalfSeconds, kSnapshotHalfSeconds);
++            } else {
++                const auto start = instant_field(p, "start_at");
++                const auto end = instant_field(p, "end_at");
++                plan = (start && end)
++                    ? plan_window_between(*buffer, *start, *end)
++                    : plan_window_around(*buffer, std::nullopt, kClipPreSeconds, kClipPostSeconds);
+             }
+-            auto clip = m_extractClip->executeCaptureWindow(
+-                eventId.empty() ? clipId : eventId, window, out, 10.0, clipId,
+-                mediaType == "SNAPSHOT" ? domain::MediaKind::Snapshot : domain::MediaKind::VideoClip);
+-            B3Envelope outEnv;
+-            outEnv.messageType = "event";
+-            outEnv.messageId = generate_message_id();
+-            outEnv.schema = "ods.s4.clip";
+-            outEnv.schemaVersion = "1.0";
+-            outEnv.producer = "S4";
+-            outEnv.publishedAt = now_iso8601_utc();
+-            outEnv.sourceId = sourceId;
+-            outEnv.sessionId = normalize_uuid(sessionId);
+-            // Captura manual: o correlation_id referencia o message_id do comando.
+-            if (!envelope.messageId.empty()) outEnv.correlationId = envelope.messageId;
+-            outEnv.capturedAt = envelope.capturedAt.value_or(
+-                application::to_iso8601(clip.timeWindow().startTime()));
+-            outEnv.sequence = next_sequence(outEnv.producer, *outEnv.sessionId);
+-            nlohmann::json payload = clip_payload(clip);
+-            payload["event_id"] = eventId.empty() ? nullptr : nlohmann::json(eventId);
+-            outEnv.payload = payload;
+-            if (m_transport) m_transport->publish("ods.s4.clip", outEnv);
+         } catch (const domain::OutOfBufferError& e) {
+-            if (m_transport && envelope.messageId.size()) {
+-                B3Envelope replyErr;
+-                replyErr.messageType = "reply";
+-                replyErr.messageId = generate_message_id();
+-                replyErr.schema = "ods.s4.capture.reply";
+-                replyErr.schemaVersion = "1.0";
+-                replyErr.producer = "S4";
+-                replyErr.publishedAt = now_iso8601_utc();
+-                replyErr.correlationId = envelope.messageId;
+-                nlohmann::json rp;
+-                rp["status"] = "ERROR";
+-                rp["error"] = {{"code", "OUT_OF_BUFFER"}, {"message", e.what()}};
+-                replyErr.payload = rp;
+-                m_transport->publish("ods.s4.capture.reply", replyErr);
+-            }
+-        } catch (const std::exception& e) {
+-            if (m_transport && envelope.messageId.size()) {
+-                B3Envelope replyErr;
+-                replyErr.messageType = "reply";
+-                replyErr.messageId = generate_message_id();
+-                replyErr.schema = "ods.s4.capture.reply";
+-                replyErr.schemaVersion = "1.0";
+-                replyErr.producer = "S4";
+-                replyErr.publishedAt = now_iso8601_utc();
+-                replyErr.correlationId = envelope.messageId;
+-                nlohmann::json rp;
+-                rp["status"] = "ERROR";
+-                rp["error"] = {{"code", "DISK_FULL"}, {"message", e.what()}};
+-                replyErr.payload = rp;
+-                m_transport->publish("ods.s4.capture.reply", replyErr);
+-            }
++            // Recusa na hora, numa resposta so, sem prometer um clip_id.
++            publish_error(m_transport, envelope.messageId, domain::OutOfBufferError::kCode, e.what());
++            return;
++        } catch (const domain::InvalidTimeWindowError& e) {
++            publish_error(m_transport, envelope.messageId, domain::OutOfBufferError::kCode,
++                          std::string("end_at must be after start_at: ") + e.what());
++            return;
++        }
++        if (plan->anchoredAtNewestFrame) {
++            std::cerr << "[S4] capture.command " << envelope.messageId
++                      << ": video source stopped and the requested instant is not in the buffer;"
++                         " using the newest frames" << std::endl;
++        }
++
++        // 6c: { "status": "OK", "clip_id": ... } IMEDIATAMENTE; o descritor
++        // completo vem depois por ods.s4.clip.
++        publish_reply(m_transport, envelope.messageId, sessionId, okPayload);
++
++        if (sessionId.empty()) {
++            sessionId = buffer->bufferStats().sessionId;
++        }
++        CaptureJob job{
++            m_extractClip, m_transport, plan->window,
++            snapshot ? domain::MediaKind::Snapshot : domain::MediaKind::VideoClip,
++            clipId, eventId,
++            (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(),
++            m_mediaDir, envelope.messageId,
++            // Captura manual: o correlation_id referencia o message_id do comando.
++            ClipEventContext{sourceId, sessionId, envelope.messageId, envelope.capturedAt}};
++        if (!m_worker) {
++            job();
++        } else if (!m_worker->submit(job)) {
++            std::cerr << "[S4] capture queue full; command " << envelope.messageId
++                      << " dropped" << std::endl;
++            publish_error(m_transport, envelope.messageId, domain::OutOfBufferError::kCode,
++                          "capture queue is full; the requested window will leave the buffer before it can be served");
+         }
+-    } catch (...) {
++    } catch (const std::exception& e) {
++        std::cerr << "[S4] capture.command handler failed: " << e.what() << std::endl;
+     }
+ }
+ 
+diff --git a/src/infrastructure/b3_bus/handlers/clip_query_handler.cpp b/src/infrastructure/b3_bus/handlers/clip_query_handler.cpp
+index 20ae1b6..c681da6 100644
+--- a/src/infrastructure/b3_bus/handlers/clip_query_handler.cpp
++++ b/src/infrastructure/b3_bus/handlers/clip_query_handler.cpp
+@@ -1,7 +1,11 @@
+ #include "s4/infrastructure/b3_bus/handlers/clip_query_handler.hpp"
++#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
+ #include "s4/infrastructure/b3_bus/clip_payload.hpp"
+ #include <nlohmann/json.hpp>
+ #include <chrono>
++#include <iomanip>
++#include <iostream>
++#include <sstream>
+ 
+ namespace ods::s4::infrastructure {
+ 
+@@ -14,8 +18,14 @@ void ClipQueryHandler::operator()(const std::string& topic, const B3Envelope& en
+     if (envelope.messageType != "query") return;
+     try {
+         const auto& p = envelope.payload;
+-        bool hasClipId = p.contains("clip_id") && !p["clip_id"].is_null();
+-        bool hasEventId = p.contains("event_id") && !p["event_id"].is_null();
++        // String vazia conta como ausente: capturas sem evento sao gravadas
++        // com event_id vazio, e {"event_id": ""} as listaria todas.
++        const auto informed = [&p](const char* key) {
++            return p.contains(key) && !p[key].is_null() &&
++                   !(p[key].is_string() && p[key].get<std::string>().empty());
++        };
++        bool hasClipId = informed("clip_id");
++        bool hasEventId = informed("event_id");
+         if (!hasClipId && !hasEventId) {
+             if (m_transport && envelope.messageId.size()) {
+                 B3Envelope replyErr;
+@@ -65,6 +75,17 @@ void ClipQueryHandler::operator()(const std::string& topic, const B3Envelope& en
+             reply.payload = rp;
+             m_transport->publish("ods.s4.clip.query.reply", reply);
+         }
++        // Diagnostico: o tempo desde o published_at e o quanto a consulta
++        // esperou ate ser atendida. Valores altos = fila no consumidor.
++        const auto age = seconds_since(envelope.publishedAt);
++        std::ostringstream ageText;
++        if (age) ageText << std::fixed << std::setprecision(2) << *age << " s";
++        else ageText << "?";
++        std::cerr << "[S4] clip.query " << envelope.messageId << " from " << envelope.producer
++                  << ": " << (hasClipId ? "clip_id=" + p["clip_id"].get<std::string>()
++                                        : "event_id=" + p["event_id"].get<std::string>())
++                  << " -> " << clips.size() << " clip(s), answered " << ageText.str()
++                  << " after published_at" << std::endl;
+     } catch (const std::exception& e) {
+         if (m_transport && envelope.messageId.size()) {
+             B3Envelope replyErr;
+diff --git a/src/infrastructure/b3_bus/handlers/s2_event_handler.cpp b/src/infrastructure/b3_bus/handlers/s2_event_handler.cpp
+index 02878fa..3a504e8 100644
+--- a/src/infrastructure/b3_bus/handlers/s2_event_handler.cpp
++++ b/src/infrastructure/b3_bus/handlers/s2_event_handler.cpp
+@@ -1,11 +1,16 @@
+ #include "s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp"
++#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
+ #include "s4/infrastructure/b3_bus/clip_payload.hpp"
+ #include "s4/application/dtos/iso_time_utils.hpp"
+ #include "s4/domain/value_objects/capture_window.hpp"
+ #include "s4/domain/errors/domain_error.hpp"
+ #include <nlohmann/json.hpp>
++#include <chrono>
+ #include <filesystem>
++#include <iomanip>
+ #include <iostream>
++#include <optional>
++#include <sstream>
+ #ifdef _WIN32
+ #include <rpc.h>
+ #else
+@@ -32,18 +37,65 @@ std::string generate_clip_id_uuid() {
+     return std::string(buffer);
+ #endif
+ }
++
++std::string seconds_text(double value) {
++    std::ostringstream out;
++    out << std::fixed << std::setprecision(1) << value << " s";
++    return out.str();
+ }
+ 
++// Tudo o que a extracao precisa, copiado: roda na thread do ExtractionWorker.
++struct S2CaptureJob {
++    std::shared_ptr<application::ExtractClipUseCase> extractClip;
++    std::shared_ptr<domain::IMediaClipRepository> repository;
++    std::shared_ptr<IEventTransport> transport;
++    domain::CaptureWindow window;
++    std::string eventId;
++    std::string clipId;
++    std::string outputPath;
++    std::string mediaDir;
++    double waitTimeoutSeconds;
++    ClipEventContext context;
++
++    void operator()() const {
++        // A fila e serial: se o mesmo evento entrou duas vezes antes de o
++        // primeiro clipe existir, a segunda vez para aqui.
++        if (!eventId.empty() && repository && !repository->findByEventId(eventId).empty()) {
++            std::cerr << "S2 event duplicate skipped: event_id=" << eventId << std::endl;
++            return;
++        }
++        const auto started = std::chrono::steady_clock::now();
++        try {
++            std::filesystem::create_directories(mediaDir);
++            const auto clip = extractClip->executeCaptureWindow(
++                eventId, window, outputPath, waitTimeoutSeconds, clipId);
++            std::cerr << "S2 event clip written: " << outputPath << " in "
++                      << seconds_text(std::chrono::duration<double>(
++                             std::chrono::steady_clock::now() - started).count())
++                      << std::endl;
++            if (transport) transport->publish("ods.s4.clip", clip_event_envelope(clip, context));
++            std::cerr << "S2 event clip published: clip_id=" << clip.clipId() << std::endl;
++        } catch (const std::exception& e) {
++            std::cerr << "S2 event clip failed: event_id=" << eventId << ": " << e.what() << std::endl;
++        }
++    }
++};
++} // namespace
++
+ S2EventHandler::S2EventHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
+                                std::shared_ptr<domain::IMediaClipRepository> repository,
+                                std::shared_ptr<IEventTransport> transport,
+                                std::string sourceId,
+-                               std::string mediaDir)
++                               std::string mediaDir,
++                               std::shared_ptr<ExtractionWorker> worker,
++                               S2CaptureOptions options)
+     : m_extractClip(std::move(extractClip)),
+       m_repository(std::move(repository)),
+       m_transport(std::move(transport)),
+       m_sourceId(std::move(sourceId)),
+-      m_mediaDir(std::move(mediaDir)) {}
++      m_mediaDir(std::move(mediaDir)),
++      m_worker(std::move(worker)),
++      m_options(options) {}
+ 
+ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& envelope) {
+     (void)topic;
+@@ -64,8 +116,7 @@ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& enve
+             std::cerr << "S2 event cannot be captured: no capture buffer" << std::endl;
+             return;
+         }
+-        domain::Nanoseconds eventTs = cb->newestCaptureTsNs();
+-        if (eventTs == 0) {
++        if (cb->newestCaptureTsNs() == 0) {
+             std::cerr << "S2 event cannot be captured: buffer clock not started" << std::endl;
+             return;
+         }
+@@ -75,45 +126,58 @@ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& enve
+             std::cerr << "S2 event duplicate skipped: event_id=" << eventId << std::endl;
+             return;
+         }
+-        std::cerr << "S2 event accepted: event_id=" << eventId
+-                  << " capture_ts=" << eventTs << std::endl;
+-        domain::CaptureWindow window = domain::CaptureWindow::around(eventTs, 5.0, 5.0);
+-        std::string clipId = generate_clip_id_uuid();
+-        std::filesystem::create_directories(m_mediaDir);
+-        std::string out = (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string();
+-        try {
+-            auto clip = m_extractClip->executeCaptureWindow(
+-                eventId.empty() ? clipId : eventId, window, out, 20.0, clipId);
+-            std::cerr << "S2 event clip written: " << out << std::endl;
+-            std::string sessionId;
+-            if (envelope.sessionId) {
+-                sessionId = *envelope.sessionId;
+-            } else if (p.contains("session_id") && p["session_id"].is_string()) {
+-                sessionId = p["session_id"].get<std::string>();
+-            } else {
+-                sessionId = cb->bufferStats().sessionId;
++
++        // O instante do evento: started_at do payload (6c) ou, na falta dele,
++        // o captured_at do envelope. Antes a janela era o quadro mais recente
++        // quando o evento CHEGAVA, qualquer que fosse a idade do evento.
++        std::optional<WallClock> instant = instant_field(p, "started_at");
++        if (!instant && envelope.capturedAt) {
++            instant = application::from_iso8601(*envelope.capturedAt);
++        }
++        if (instant) {
++            const double age = std::chrono::duration<double>(
++                std::chrono::system_clock::now() - *instant).count();
++            if (age > m_options.maxEventAgeSeconds) {
++                std::cerr << "S2 event too old for the buffer, skipped: event_id=" << eventId
++                          << " age=" << seconds_text(age) << std::endl;
++                return;
+             }
+-            B3Envelope outEnv;
+-            outEnv.messageType = "event";
+-            outEnv.messageId = generate_message_id();
+-            outEnv.schema = "ods.s4.clip";
+-            outEnv.schemaVersion = "1.0";
+-            outEnv.producer = "S4";
+-            outEnv.publishedAt = now_iso8601_utc();
+-            outEnv.sessionId = normalize_uuid(sessionId);
+-            if (envelope.sourceId) outEnv.sourceId = envelope.sourceId; else outEnv.sourceId = m_sourceId;
++        }
++
++        std::optional<PlannedWindow> plan;
++        try {
++            plan = plan_window_around(*cb, instant, m_options.preSeconds, m_options.postSeconds);
++        } catch (const domain::OutOfBufferError& e) {
++            std::cerr << "S2 event out of buffer, skipped: event_id=" << eventId << ": "
++                      << e.what() << std::endl;
++            return;
++        }
++        std::cerr << "S2 event accepted: event_id=" << eventId
++                  << " capture_ts=" << (plan->window.startNs() + plan->window.endNs()) / 2
++                  << (plan->anchoredAtNewestFrame
++                          ? " (video source stopped; using the newest frames)" : "")
++                  << std::endl;
++
++        std::string sessionId;
++        if (envelope.sessionId) {
++            sessionId = *envelope.sessionId;
++        } else if (p.contains("session_id") && p["session_id"].is_string()) {
++            sessionId = p["session_id"].get<std::string>();
++        } else {
++            sessionId = cb->bufferStats().sessionId;
++        }
++        const std::string clipId = generate_clip_id_uuid();
++        S2CaptureJob job{
++            m_extractClip, m_repository, m_transport, plan->window, eventId, clipId,
++            (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(),
++            m_mediaDir, m_options.waitTimeoutSeconds,
+             // Captura automatica: o correlation_id referencia o event_id.
+-            outEnv.correlationId = eventId.empty() ? envelope.messageId : eventId;
+-            outEnv.capturedAt = envelope.capturedAt.value_or(
+-                application::to_iso8601(clip.timeWindow().startTime()));
+-            outEnv.sequence = next_sequence(outEnv.producer, *outEnv.sessionId);
+-            nlohmann::json payload = clip_payload(clip);
+-            payload["event_id"] = eventId.empty() ? nullptr : nlohmann::json(eventId);
+-            outEnv.payload = payload;
+-            if (m_transport) m_transport->publish("ods.s4.clip", outEnv);
+-            std::cerr << "S2 event clip published: clip_id=" << clip.clipId() << std::endl;
+-        } catch (const std::exception& e) {
+-            std::cerr << "S2 event clip failed: " << e.what() << std::endl;
++            ClipEventContext{envelope.sourceId.value_or(m_sourceId), sessionId,
++                             eventId.empty() ? envelope.messageId : eventId, envelope.capturedAt}};
++        if (!m_worker) {
++            job();
++        } else if (!m_worker->submit(job)) {
++            std::cerr << "S2 event dropped, capture queue full: event_id=" << eventId << std::endl;
+         }
+     } catch (const std::exception& e) {
+         std::cerr << "S2 event handler failed: " << e.what() << std::endl;
+diff --git a/src/infrastructure/database/sqlite_media_clip_repository.cpp b/src/infrastructure/database/sqlite_media_clip_repository.cpp
+index e20ecaa..803136a 100644
+--- a/src/infrastructure/database/sqlite_media_clip_repository.cpp
++++ b/src/infrastructure/database/sqlite_media_clip_repository.cpp
+@@ -222,6 +222,11 @@ void SQLiteMediaClipRepository::migrateSchema() {
+         " WHERE media_type IS NULL;"
+         "UPDATE media_clips SET expires_at_ms = created_at_ms + 604800000"
+         " WHERE expires_at_ms IS NULL;"
++        // Ate a correcao do event_id, capturas sem evento eram gravadas com o
++        // proprio clip_id no lugar do event_id. Nenhum evento real tem o id de
++        // um clipe (o clip_id e um UUID gerado pelo S4), entao essas linhas sao
++        // exatamente as capturas sem evento: voltam a ter event_id vazio.
++        "UPDATE media_clips SET event_id = '' WHERE event_id = clip_id;"
+         "CREATE INDEX IF NOT EXISTS idx_media_clips_event_id ON media_clips(event_id);",
+         "failed to backfill media_clips");
+ }
+diff --git a/src/infrastructure/gstreamer/ring_buffer_ram_facade.cpp b/src/infrastructure/gstreamer/ring_buffer_ram_facade.cpp
+index 716f1ff..e1a8f78 100644
+--- a/src/infrastructure/gstreamer/ring_buffer_ram_facade.cpp
++++ b/src/infrastructure/gstreamer/ring_buffer_ram_facade.cpp
+@@ -1,5 +1,6 @@
+ #include "s4/infrastructure/gstreamer/ring_buffer_ram_facade.hpp"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <utility>
+@@ -102,6 +103,7 @@ void RingBufferRAMFacade::onFrame(const CapturedFrame& frame) {
+             } else {
+                 ingest(frame);
+             }
++            m_lastFrameAt = std::chrono::steady_clock::now();
+         } catch (const domain::DomainError& error) {
+             // Quadro invalido nao derruba a captura: e contado e registrado,
+             // porque B2 exige que nada seja descartado silenciosamente.
+@@ -257,11 +259,25 @@ application::ExtractedSegment RingBufferRAMFacade::extractCaptureWindow(
+     // prender a thread do chamador ate o timeout.
+     rejectIfOutOfBuffer(window);
+     const std::uint64_t generation = m_sessionGeneration;
+-    const auto timeout = std::chrono::duration<double>(waitTimeoutSeconds);
+-    m_frameArrived.wait_for(lock, timeout, [this, &window, generation] {
++    const auto deadline = std::chrono::steady_clock::now() +
++        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++            std::chrono::duration<double>(waitTimeoutSeconds));
++    const auto done = [this, &window, generation] {
+         return !m_isCapturing.load() || m_sessionGeneration != generation ||
+                hasReached(window.endNs());
+-    });
++    };
++    // Espera em fatias curtas para notar uma fonte que PAROU no meio da
++    // espera: sem quadro novo, o pos-evento nunca chega, e o timeout inteiro
++    // (20 s por evento do S2) so prenderia quem pediu o clipe — foi isso que
++    // travou o consumidor Kafka com o replay encerrado na VM.
++    while (!done() && !isStalledLocked()) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline) {
++            break;
++        }
++        m_frameArrived.wait_for(lock, std::min<std::chrono::steady_clock::duration>(
++            deadline - now, std::chrono::milliseconds(100)));
++    }
+     // stopCapture() pode ter fechado a arena enquanto esperavamos o pos-evento.
+     if (!m_isCapturing.load()) {
+         throw domain::BufferNotRunningError("capture stopped while waiting for the post-event");
+@@ -309,6 +325,22 @@ bool RingBufferRAMFacade::hasReached(Nanoseconds targetTsNs) const {
+     return !m_ringBuffer->empty() && m_ringBuffer->newestCaptureTsNs() >= targetTsNs;
+ }
+ 
++// Chamado com m_mutex travado. Antes do primeiro quadro a fonte nao esta
++// "parada", so ainda nao comecou: quem espera os primeiros quadros continua
++// esperando ate o timeout, como antes.
++bool RingBufferRAMFacade::isStalledLocked() const {
++    if (!m_lastFrameAt.has_value()) {
++        return false;
++    }
++    const auto silence = std::chrono::steady_clock::now() - *m_lastFrameAt;
++    return silence > std::chrono::duration<double>(m_config.stalledSourceSeconds);
++}
++
++bool RingBufferRAMFacade::sourceStalled() const {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    return isStalledLocked();
++}
++
+ // ------------------------------------------------------------------ inspecao
+ 
+ domain::BufferStats RingBufferRAMFacade::stats() const {
+diff --git a/src/main.cpp b/src/main.cpp
+index 3166594..9cc4e2e 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,6 +1,8 @@
+ 
+ #include "s4/infrastructure/b3_bus/kafka_event_transport.hpp"
+ #include "s4/infrastructure/b3_bus/message_router.hpp"
++#include "s4/infrastructure/b3_bus/clip_payload.hpp"
++#include "s4/infrastructure/b3_bus/extraction_worker.hpp"
+ #include "s4/infrastructure/b3_bus/handlers/session_started_handler.hpp"
+ #include "s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp"
+ #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
+@@ -710,6 +712,7 @@ int main(int argc, char* argv[]) {
+     // Kafka/B3 event bus integration
+     std::shared_ptr<ods::s4::infrastructure::IEventTransport> kafkaTransport;
+     std::shared_ptr<ods::s4::infrastructure::MessageRouter> messageRouter;
++    std::shared_ptr<ods::s4::infrastructure::ExtractionWorker> extractionWorker;
+     if (kafkaEnabled) {
+ #ifdef ODS_S4_WITH_KAFKA
+         try {
+@@ -724,16 +727,43 @@ int main(int argc, char* argv[]) {
+         std::cerr << "Kafka requested but not compiled (ODS_S4_WITH_KAFKA disabled)\n";
+ #endif
+         if (kafkaTransport) {
++            // As extracoes (que esperam o pos-evento) rodam fora da thread do
++            // consumidor: uma rajada de ods.s2.event nao segura mais as
++            // consultas ods.s4.clip.query atras dela.
++            extractionWorker = std::make_shared<ods::s4::infrastructure::ExtractionWorker>();
++            ods::s4::infrastructure::S2CaptureOptions s2Options;
++            s2Options.preSeconds = depth.preRollSeconds;
++            // Evento mais velho que o buffer nao tem mais video; 60 s cobre a
++            // latencia de entrega com folga.
++            s2Options.maxEventAgeSeconds = std::max(60.0, bufferConfig.windowSeconds);
+             messageRouter = std::make_shared<ods::s4::infrastructure::MessageRouter>(kafkaTransport);
+             messageRouter->register_handler("ods.session.started",
+                 ods::s4::infrastructure::SessionStartedHandler(mediaBuffer));
+             messageRouter->register_handler("ods.s2.event",
+-                ods::s4::infrastructure::S2EventHandler(extractClip, repository, kafkaTransport, cameraId, mediaDir));
++                ods::s4::infrastructure::S2EventHandler(extractClip, repository, kafkaTransport, cameraId,
++                                                        mediaDir, extractionWorker, s2Options));
+             messageRouter->register_handler("ods.s4.capture.command",
+-                ods::s4::infrastructure::CaptureCommandHandler(extractClip, repository, kafkaTransport, cameraId, mediaDir));
++                ods::s4::infrastructure::CaptureCommandHandler(extractClip, repository, kafkaTransport, cameraId,
++                                                               mediaDir, extractionWorker));
+             messageRouter->register_handler("ods.s4.clip.query",
+                 ods::s4::infrastructure::ClipQueryHandler(repository, kafkaTransport));
+             messageRouter->start();
++            // POST /api/v1/events tambem conclui um clipe, e a 6c publica
++            // ods.s4.clip para TODO clipe, nao so para os pedidos pelo barramento.
++            // O correlation_id e o event_id do POST (sempre presente: a rota
++            // gera um UUID quando o pedido nao traz um).
++            server.setOnClipCreated(
++                [kafkaTransport, extractClip, cameraId](const ods::s4::domain::MediaClip& clip) {
++                    std::string clipSession;
++                    if (const auto buffer = extractClip->captureBuffer()) {
++                        clipSession = buffer->bufferStats().sessionId;
++                    }
++                    kafkaTransport->publish("ods.s4.clip",
++                        ods::s4::infrastructure::clip_event_envelope(
++                            clip, {cameraId, clipSession, clip.eventId(), std::nullopt}));
++                    std::cerr << "HTTP clip published: clip_id=" << clip.clipId()
++                              << " event_id=" << clip.eventId() << std::endl;
++                });
+             std::cout << "Kafka/B3 bus enabled: " << kafkaConfig.brokers
+                       << " (group " << kafkaConfig.groupId << ")\n";
+         }
+@@ -805,6 +835,12 @@ int main(int argc, char* argv[]) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+     }
+ 
++    // A fila para ANTES do transporte: a extracao em curso termina e o clipe
++    // dela ainda sai no flush do produtor; os pedidos pendentes sao descartados
++    // (o video deles estava no buffer de RAM, que vai junto).
++    if (extractionWorker) {
++        extractionWorker->stop();
++    }
+     if (messageRouter) {
+         messageRouter->stop();
+     }
+diff --git a/src/presentation/http/clip_descriptor_controller.cpp b/src/presentation/http/clip_descriptor_controller.cpp
+index ac23d5a..32edcb9 100644
+--- a/src/presentation/http/clip_descriptor_controller.cpp
++++ b/src/presentation/http/clip_descriptor_controller.cpp
+@@ -20,6 +20,7 @@ std::optional<application::ClipDescriptorDTO> ClipDescriptorController::getClipD
+     const auto& clip = *clipOpt;
+     application::ClipDescriptorDTO dto;
+     dto.clipId = clip.clipId();
++    dto.eventId = clip.eventId();
+     dto.fileUri = clip.filePath();
+     dto.startTimeIso = application::to_iso8601(clip.timeWindow().startTime());
+     dto.endTimeIso = application::to_iso8601(clip.timeWindow().endTime());
+diff --git a/src/presentation/http/clip_descriptor_http_server.cpp b/src/presentation/http/clip_descriptor_http_server.cpp
+index 39d6411..5e6a2ed 100644
+--- a/src/presentation/http/clip_descriptor_http_server.cpp
++++ b/src/presentation/http/clip_descriptor_http_server.cpp
+@@ -20,6 +20,7 @@
+ #include <exception>
+ #include <filesystem>
+ #include <iomanip>
++#include <iostream>
+ #include <optional>
+ #include <sstream>
+ #include <thread>
+@@ -289,6 +290,12 @@ std::string to_json(const application::ClipDescriptorDTO& dto) {
+     std::ostringstream out;
+     out << "{\n";
+     out << "  \"clip_id\": \"" << json_escape(dto.clipId) << "\",\n";
++    // Mesmo campo e mesma regra do payload de ods.s4.clip: null sem evento.
++    if (dto.eventId.empty()) {
++        out << "  \"event_id\": null,\n";
++    } else {
++        out << "  \"event_id\": \"" << json_escape(dto.eventId) << "\",\n";
++    }
+     out << "  \"file_uri\": \"" << json_escape(dto.fileUri) << "\",\n";
+     out << "  \"start_time\": \"" << json_escape(dto.startTimeIso) << "\",\n";
+     out << "  \"end_time\": \"" << json_escape(dto.endTimeIso) << "\",\n";
+@@ -328,10 +335,25 @@ struct ClipDescriptorHttpServer::Impl {
+     std::shared_ptr<ClipDescriptorController> controller;
+     std::shared_ptr<application::ExtractClipUseCase> clipUseCase;
+     std::string mediaDir;
++    ClipDescriptorHttpServer::ClipCreatedHandler onClipCreated;
+     httplib::Server server;
+     std::thread thread;
+     std::atomic<bool> running{false};
+     int boundPort{0};
++
++    // O clipe ja esta gravado quando o aviso sai: um erro ao anuncia-lo vai
++    // para o log, e a resposta HTTP continua sendo 201.
++    void notifyClipCreated(const domain::MediaClip& clip) const {
++        if (!onClipCreated) {
++            return;
++        }
++        try {
++            onClipCreated(clip);
++        } catch (const std::exception& error) {
++            std::cerr << "[S4] clip " << clip.clipId()
++                      << " saved, but announcing it failed: " << error.what() << '\n';
++        }
++    }
+ };
+ 
+ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
+@@ -521,6 +543,7 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
+                         const auto clip = m_impl->clipUseCase->executeCaptureWindow(
+                             eventId, window, outputPath, kCaptureWindowWaitTimeoutSeconds
+                         );
++                        m_impl->notifyClipCreated(clip);
+                         const auto descriptor = m_impl->controller->getClipDescriptor(clip.clipId());
+                         response.status = 201;
+                         response.set_content(
+@@ -548,6 +571,7 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
+ 
+                     const domain::TimeWindow timeWindow(start, end);
+                     const auto clip = m_impl->clipUseCase->execute(eventId, timeWindow, outputPath);
++                    m_impl->notifyClipCreated(clip);
+                     const auto descriptor = m_impl->controller->getClipDescriptor(clip.clipId());
+                     response.status = 201;
+                     response.set_content(to_json(*descriptor), "application/json; charset=utf-8");
+@@ -585,6 +609,10 @@ ClipDescriptorHttpServer::~ClipDescriptorHttpServer() {
+     stop();
+ }
+ 
++void ClipDescriptorHttpServer::setOnClipCreated(ClipCreatedHandler handler) {
++    m_impl->onClipCreated = std::move(handler);
++}
++
+ bool ClipDescriptorHttpServer::bind(int port) {
+     if (port == 0) {
+         m_impl->boundPort = m_impl->server.bind_to_any_port("0.0.0.0");
+diff --git a/tests/integration/test_http_post_event.cpp b/tests/integration/test_http_post_event.cpp
+index 26c456e..225f284 100644
+--- a/tests/integration/test_http_post_event.cpp
++++ b/tests/integration/test_http_post_event.cpp
+@@ -3,6 +3,8 @@
+ #include <filesystem>
+ #include <iostream>
+ #include <memory>
++#include <mutex>
++#include <stdexcept>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -140,6 +142,63 @@ void test_deve_criar_clipe_atraves_de_post() {
+     server.stop();
+ }
+ 
++std::string legacy_window_body(const std::string& eventId, std::chrono::system_clock::time_point start) {
++    return "{\"event_id\":\"" + eventId + "\",\"start_ms\":" + std::to_string(epoch_ms(start)) +
++           ",\"end_ms\":" + std::to_string(epoch_ms(start) + 30) + "}";
++}
++
++// A 6c publica ods.s4.clip para todo clipe concluido: o POST avisa quem liga o
++// barramento (o main) e devolve o event_id no descritor.
++void test_post_deve_devolver_event_id_e_avisar_o_clipe_criado() {
++    const auto start = std::chrono::system_clock::now();
++    Fixture fixture;
++    fixture.buffer->feedFrame({to_bytes("FRAME_00"), start});
++    fixture.buffer->feedFrame({to_bytes("FRAME_01"), start + std::chrono::milliseconds(10)});
++
++    std::mutex mutex;
++    std::vector<domain::MediaClip> announced;
++    presentation::ClipDescriptorHttpServer server(
++        fixture.repository, fixture.useCase, fixture.mediaDir.string());
++    server.setOnClipCreated([&mutex, &announced](const domain::MediaClip& clip) {
++        std::lock_guard<std::mutex> lock(mutex);
++        announced.push_back(clip);
++    });
++    ODS_CHECK(server.bind(0) && server.start());
++
++    httplib::Client client("127.0.0.1", server.port());
++    const auto response = post_event(client, legacy_window_body("evt-post-aviso", start));
++    ODS_CHECK(response && response->status == 201);
++    ODS_CHECK(response->body.find("\"event_id\": \"evt-post-aviso\"") != std::string::npos);
++
++    std::lock_guard<std::mutex> lock(mutex);
++    ODS_CHECK(announced.size() == 1u);
++    ODS_CHECK(announced.front().eventId() == "evt-post-aviso");
++    ODS_CHECK(announced.front().clipId() == response_clip_id(response->body));
++    server.stop();
++}
++
++// O clipe ja esta gravado quando o aviso sai: um barramento fora do ar nao
++// pode transformar o POST em erro.
++void test_post_deve_responder_201_mesmo_quando_o_aviso_falhar() {
++    const auto start = std::chrono::system_clock::now();
++    Fixture fixture;
++    fixture.buffer->feedFrame({to_bytes("FRAME_00"), start});
++    fixture.buffer->feedFrame({to_bytes("FRAME_01"), start + std::chrono::milliseconds(10)});
++
++    presentation::ClipDescriptorHttpServer server(
++        fixture.repository, fixture.useCase, fixture.mediaDir.string());
++    server.setOnClipCreated([](const domain::MediaClip&) {
++        throw std::runtime_error("broker fora do ar");
++    });
++    ODS_CHECK(server.bind(0) && server.start());
++
++    httplib::Client client("127.0.0.1", server.port());
++    const auto response = post_event(client, legacy_window_body("evt-post-falha", start));
++    ODS_CHECK(response && response->status == 201);
++    ODS_CHECK(fixture.repository->findByEventId("evt-post-falha").size() == 1u);
++    server.stop();
++}
++
+ void test_deve_rejeitar_event_id_invalido() {
+     const auto start = std::chrono::system_clock::now();
+     Fixture fixture;
+@@ -207,6 +266,8 @@ int main() {
+     test_deve_rejeitar_event_id_invalido();
+     test_deve_rejeitar_janela_invertida();
+     test_deve_responder_500_quando_janela_sem_frames();
++    test_post_deve_devolver_event_id_e_avisar_o_clipe_criado();
++    test_post_deve_responder_201_mesmo_quando_o_aviso_falhar();
+     std::cout << "All S4 POST event tests passed successfully!\n";
+     return 0;
+ }
+\ No newline at end of file
+diff --git a/tests/integration/test_http_server.cpp b/tests/integration/test_http_server.cpp
+index 133823c..bf18de3 100644
+--- a/tests/integration/test_http_server.cpp
++++ b/tests/integration/test_http_server.cpp
+@@ -244,6 +244,32 @@ void test_deve_responder_410_sem_caminho_quando_clipe_vencer_ou_for_expurgado()
+     server.stop();
+ }
+ 
++// O descritor HTTP e o payload de ods.s4.clip dizem a mesma coisa sobre o
++// evento: o event_id quando ha um, null quando a captura nao tem evento.
++void test_deve_expor_event_id_no_descritor_e_null_sem_evento() {
++    auto repository = std::make_shared<infrastructure::InMemoryMediaClipRepository>();
++    const auto now = std::chrono::system_clock::now();
++    const domain::TimeWindow window(now - std::chrono::seconds(10), now);
++    repository->save(domain::MediaClip(
++        "clip-com-evento", "6d9f2b1c-3e4a-4b5c-8d6e-7f8a9b0c1d2e", "/nvme/clips/a.mp4", "sha",
++        window, true, false, now, {}, domain::MediaKind::VideoClip, now + std::chrono::hours(1)));
++    repository->save(domain::MediaClip(
++        "clip-sem-evento", "", "/nvme/clips/b.mp4", "sha",
++        window, true, false, now, {}, domain::MediaKind::VideoClip, now + std::chrono::hours(1)));
++    presentation::ClipDescriptorHttpServer server(repository);
++    ODS_CHECK(server.bind(0) && server.start());
++
++    const auto withEvent = get_until(server.port(), "/api/v1/clips/clip-com-evento", 200);
++    ODS_CHECK(withEvent && withEvent->status == 200);
++    ODS_CHECK(withEvent->body.find("\"event_id\": \"6d9f2b1c-3e4a-4b5c-8d6e-7f8a9b0c1d2e\"") !=
++              std::string::npos);
++
++    const auto withoutEvent = get_until(server.port(), "/api/v1/clips/clip-sem-evento", 200);
++    ODS_CHECK(withoutEvent && withoutEvent->status == 200);
++    ODS_CHECK(withoutEvent->body.find("\"event_id\": null") != std::string::npos);
++    server.stop();
++}
++
+ int main() {
+     std::cout << "Running S4 HTTP Server Integration Tests...\n";
+     test_deve_responder_200_com_json_dto_quando_clipe_existe();
+@@ -254,6 +280,7 @@ int main() {
+     test_deve_expor_cors_no_get_e_no_preflight();
+     test_deve_expor_media_type_e_expires_at_quando_clipe_estiver_no_prazo();
+     test_deve_responder_410_sem_caminho_quando_clipe_vencer_ou_for_expurgado();
++    test_deve_expor_event_id_no_descritor_e_null_sem_evento();
+     std::cout << "All S4 HTTP tests passed successfully!\n";
+     return 0;
+ }
+\ No newline at end of file
+diff --git a/tests/integration/test_ring_buffer_runtime.cpp b/tests/integration/test_ring_buffer_runtime.cpp
+index 186b815..3fdaf60 100644
+--- a/tests/integration/test_ring_buffer_runtime.cpp
++++ b/tests/integration/test_ring_buffer_runtime.cpp
+@@ -266,6 +266,80 @@ void test_deve_devolver_trecho_truncado_quando_timeout_expirar_antes_do_depois()
+     facade->stopCapture();
+ }
+ 
++// Replay que chegou ao fim (o caso da VM): o pos-evento nunca vai chegar.
++// Antes, cada pedido esperava o timeout inteiro; agora sai na hora, truncado.
++void test_nao_deve_esperar_o_pos_evento_quando_a_fonte_ja_tiver_parado() {
++    auto source = std::make_unique<ManualFrameSource>();
++    auto* raw = source.get();
++    auto cfg = config(30.0);
++    cfg.stalledSourceSeconds = 0.1;
++    auto facade = make_facade(cfg, std::move(source));
++    facade->startCapture("ignored");
++    for (int second = 0; second <= 10; ++second) {
++        raw->emit(second * S);
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(200));
++    ODS_CHECK(facade->sourceStalled());
++
++    const auto begin = std::chrono::steady_clock::now();
++    const auto segment = facade->extractAround(10 * S, 2.0, 5.0, 5.0);
++    const auto elapsed = std::chrono::steady_clock::now() - begin;
++
++    ODS_CHECK(elapsed < std::chrono::milliseconds(500));
++    ODS_CHECK(segment.isTruncatedAtEnd);
++    ODS_CHECK(segment.lastCaptureTsNs() == 10 * S);
++    facade->stopCapture();
++}
++
++// A fonte para NO MEIO da espera: a extracao percebe e sai, sem o timeout.
++void test_deve_parar_de_esperar_quando_a_fonte_parar_durante_a_espera() {
++    auto source = std::make_unique<ManualFrameSource>();
++    auto* raw = source.get();
++    auto cfg = config(30.0);
++    cfg.stalledSourceSeconds = 0.3;
++    auto facade = make_facade(cfg, std::move(source));
++    facade->startCapture("ignored");
++    for (int second = 0; second <= 10; ++second) {
++        raw->emit(second * S);
++    }
++    ODS_CHECK(!facade->sourceStalled());
++
++    const auto begin = std::chrono::steady_clock::now();
++    const auto segment = facade->extractAround(10 * S, 2.0, 5.0, 5.0);
++    const auto elapsed = std::chrono::steady_clock::now() - begin;
++
++    ODS_CHECK(elapsed >= std::chrono::milliseconds(250));
++    ODS_CHECK(elapsed < std::chrono::seconds(2));
++    ODS_CHECK(segment.isTruncatedAtEnd);
++    facade->stopCapture();
++}
++
++// Fonte viva (quadros chegando): continua esperando o pos-evento como antes.
++void test_deve_continuar_esperando_o_pos_evento_quando_a_fonte_estiver_viva() {
++    auto source = std::make_unique<ManualFrameSource>();
++    auto* raw = source.get();
++    auto cfg = config(30.0);
++    cfg.stalledSourceSeconds = 0.3;
++    auto facade = make_facade(cfg, std::move(source));
++    facade->startCapture("ignored");
++    for (int second = 0; second <= 10; ++second) {
++        raw->emit(second * S);
++    }
++    // Um quadro a cada 100 ms (abaixo do limite de 300 ms) ate cobrir o pos.
++    std::thread live([raw] {
++        for (int second = 11; second <= 13; ++second) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++            raw->emit(second * S);
++        }
++    });
++    const auto segment = facade->extractAround(10 * S, 2.0, 3.0, 5.0);
++    live.join();
++
++    ODS_CHECK(!segment.isTruncatedAtEnd);
++    ODS_CHECK(segment.lastCaptureTsNs() == 13 * S);
++    facade->stopCapture();
++}
++
+ // Quem espera pelo pos-evento precisa ser liberado assim que a captura para,
+ // e nao so quando o timeout (aqui 10 s) expirar.
+ void test_deve_liberar_extracao_pendente_quando_captura_for_parada() {
+@@ -842,6 +916,9 @@ int main() {
+     test_deve_entregar_trecho_truncado_quando_janela_so_comecar_antes_do_quadro_mais_antigo();
+     test_deve_lancar_out_of_buffer_quando_sessao_mudar_durante_a_espera_do_pos_evento();
+     test_deve_recusar_subir_quando_janela_nao_cobrir_a_profundidade_exigida();
++    test_nao_deve_esperar_o_pos_evento_quando_a_fonte_ja_tiver_parado();
++    test_deve_parar_de_esperar_quando_a_fonte_parar_durante_a_espera();
++    test_deve_continuar_esperando_o_pos_evento_quando_a_fonte_estiver_viva();
+ 
+     std::cout << "test_s4_ring_buffer_runtime: all tests passed\n";
+     return 0;
+diff --git a/tests/integration/test_sqlite_repository.cpp b/tests/integration/test_sqlite_repository.cpp
+index 89554bf..2d073a0 100644
+--- a/tests/integration/test_sqlite_repository.cpp
++++ b/tests/integration/test_sqlite_repository.cpp
+@@ -181,6 +181,25 @@ void test_deve_migrar_banco_antigo_preenchendo_tipo_e_prazo_quando_abrir() {
+     std::filesystem::remove(dbPath);
+ }
+ 
++// Bancos gravados antes da correcao do event_id: capturas sem evento guardavam
++// o proprio clip_id como event_id. Ao abrir, elas voltam a ficar sem evento;
++// clipes com evento de verdade nao mudam.
++void test_deve_limpar_event_id_copiado_do_clip_id_quando_abrir() {
++    const std::string dbPath = make_temp_db_path() + ".evento";
++    {
++        infrastructure::SQLiteMediaClipRepository repo(dbPath);
++        repo.save(make_clip("captura-antiga", "captura-antiga", true, false));
++        repo.save(make_clip("clipe-de-evento", "evt-real", true, false));
++    }
++    infrastructure::SQLiteMediaClipRepository reopened(dbPath);
++    const auto capture = reopened.findById("captura-antiga");
++    const auto withEvent = reopened.findById("clipe-de-evento");
++    ODS_CHECK(capture.has_value() && capture->eventId().empty());
++    ODS_CHECK(withEvent.has_value() && withEvent->eventId() == "evt-real");
++    ODS_CHECK(reopened.findByEventId("captura-antiga").empty());
++    std::filesystem::remove(dbPath);
++}
++
+ int main() {
+     std::cout << "Running S4 SQLite Repository Integration Tests...\n";
+     test_deve_persistir_e_recuperar_clipe_com_pois();
+@@ -190,6 +209,7 @@ int main() {
+     test_deve_recuperar_dados_apos_reabrir_database();
+     test_deve_persistir_tipo_e_expires_at_quando_clipe_for_salvo();
+     test_deve_migrar_banco_antigo_preenchendo_tipo_e_prazo_quando_abrir();
++    test_deve_limpar_event_id_copiado_do_clip_id_quando_abrir();
+     std::cout << "All S4 SQLite tests passed successfully!\n";
+     return 0;
+ }
+\ No newline at end of file
+diff --git a/tests/unit/test_b3_handlers.cpp b/tests/unit/test_b3_handlers.cpp
+index b7a3c5f..888eaa4 100644
+--- a/tests/unit/test_b3_handlers.cpp
++++ b/tests/unit/test_b3_handlers.cpp
+@@ -3,18 +3,24 @@
+ // event_id (automatico) ou o message_id do comando (manual).
+ #include "tests/ods_check.hpp"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <iostream>
++#include <future>
+ #include <memory>
++#include <mutex>
+ #include <stdexcept>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include "s4/application/services/capture_buffer_reader.hpp"
+ #include "s4/application/services/media_muxer.hpp"
+ #include "s4/application/use_cases/extract_clip.hpp"
++#include "s4/infrastructure/b3_bus/clip_payload.hpp"
+ #include "s4/infrastructure/b3_bus/envelope.hpp"
++#include "s4/infrastructure/b3_bus/extraction_worker.hpp"
+ #include "s4/application/dtos/iso_time_utils.hpp"
+ #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
+ #include "s4/infrastructure/b3_bus/handlers/clip_query_handler.hpp"
+@@ -39,9 +45,21 @@ public:
+     };
+ 
+     void subscribe(const std::string&, MessageHandler) override {}
++    // A extracao publica da thread do ExtractionWorker: o vetor e protegido.
++    // Os testes so leem depois de waitIdle() ou com o worker parado.
+     void publish(const std::string& topic, const infrastructure::B3Envelope& envelope) override {
++        std::lock_guard<std::mutex> lock(mutex);
+         published.push_back({topic, envelope});
+     }
++
++    std::size_t count(const std::string& topic) {
++        std::lock_guard<std::mutex> lock(mutex);
++        std::size_t n = 0;
++        for (const auto& item : published) n += item.topic == topic ? 1 : 0;
++        return n;
++    }
++
++    std::mutex mutex;
+     void start() override {}
+     void stop() override {}
+ 
+@@ -63,6 +81,10 @@ public:
+ 
+     application::ExtractedSegment extractCaptureWindow(
+         const domain::CaptureWindow& window, double) override {
++        ++extractions;
++        if (gate.valid()) {
++            gate.wait();
++        }
+         application::ExtractedFrame frame;
+         frame.sequence = 0;
+         frame.captureTsNs = window.startNs();
+@@ -84,12 +106,26 @@ public:
+ 
+     Nanoseconds newestCaptureTsNs() const override { return 1000 * kSecond; }
+ 
++    // Relogio como o de uma fonte viva: o quadro mais recente (1000 s) e
++    // "agora", e o buffer cobre os ultimos 10 s. Um evento recem-publicado
++    // (started_at = agora) cai dentro dele, como em producao.
+     std::chrono::system_clock::time_point toWallClock(Nanoseconds captureTsNs) const override {
+-        return std::chrono::system_clock::time_point(std::chrono::seconds(captureTsNs / kSecond));
++        return m_newestWall + std::chrono::duration_cast<std::chrono::system_clock::duration>(
++            std::chrono::nanoseconds(captureTsNs - 1000 * kSecond));
+     }
+ 
++    [[nodiscard]] bool sourceStalled() const override { return stalled; }
++
++    bool stalled{false};
++    // Teste do worker: com o portao fechado a extracao fica presa aqui, como
++    // se esperasse o pos-evento de 20 s.
++    std::shared_future<void> gate;
++    std::atomic<int> extractions{0};
++
+ private:
+     std::string m_session;
++    std::chrono::system_clock::time_point m_newestWall{
++        std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now())};
+ };
+ 
+ class FakeMuxer : public application::IMediaMuxer {
+@@ -108,8 +144,9 @@ struct Fixture {
+     std::shared_ptr<application::ExtractClipUseCase> useCase;
+     std::shared_ptr<RecordingTransport> transport{std::make_shared<RecordingTransport>()};
+ 
++    std::shared_ptr<FakeCaptureBuffer> capture{std::make_shared<FakeCaptureBuffer>("exec-demo-1")};
++
+     Fixture() {
+-        auto capture = std::make_shared<FakeCaptureBuffer>("exec-demo-1");
+         useCase = std::make_shared<application::ExtractClipUseCase>(
+             repository,
+             legacyBuffer,
+@@ -128,7 +165,8 @@ infrastructure::B3Envelope s2_event(const std::string& eventId) {
+     envelope.producer = "S2";
+     envelope.publishedAt = infrastructure::now_iso8601_utc();
+     envelope.sessionId = "exec-demo-1";
+-    envelope.capturedAt = "2026-10-29T12:00:00.000Z";
++    // Evento recem-publicado: o instante dele esta dentro do buffer.
++    envelope.capturedAt = infrastructure::now_iso8601_utc();
+     envelope.payload = {
+         {"event_id", eventId}, {"status", "CONFIRMED"}, {"phase", "STARTED"}};
+     return envelope;
+@@ -138,12 +176,13 @@ void test_clip_automatico_deve_ter_campos_obrigatorios_do_envelope() {
+     Fixture fixture;
+     infrastructure::S2EventHandler handler(
+         fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
+-    handler("ods.s2.event", s2_event("evt-123"));
++    const auto event = s2_event("evt-123");
++    handler("ods.s2.event", event);
+ 
+     const auto* clip = fixture.transport->find("ods.s4.clip");
+     ODS_CHECK(clip != nullptr);
+     ODS_CHECK(clip->capturedAt.has_value());
+-    ODS_CHECK(*clip->capturedAt == "2026-10-29T12:00:00.000Z");
++    ODS_CHECK(*clip->capturedAt == *event.capturedAt);
+     ODS_CHECK(clip->sequence.has_value());
+     ODS_CHECK(clip->sessionId.has_value());
+     ODS_CHECK(infrastructure::is_uuid(*clip->sessionId));
+@@ -168,7 +207,7 @@ void test_clip_manual_deve_correlacionar_com_message_id_do_comando() {
+     command.producer = "B6";
+     command.publishedAt = infrastructure::now_iso8601_utc();
+     command.sessionId = "exec-demo-1";
+-    command.capturedAt = "2026-10-29T12:00:01.000Z";
++    command.capturedAt = infrastructure::now_iso8601_utc();
+     command.payload = {{"media_type", "CLIP"}};
+     handler("ods.s4.capture.command", command);
+ 
+@@ -311,6 +350,310 @@ void test_deve_avisar_o_expurgo_quando_um_clipe_novo_for_salvo() {
+     ODS_CHECK(fixture.repository->findByEventId("evt-aviso-2").size() == 1u);
+ }
+ 
++// ------------------------------------------------------------- event_id (6c)
++
++constexpr const char* kEventUuid = "6d9f2b1c-3e4a-4b5c-8d6e-7f8a9b0c1d2e";
++
++void test_evento_do_s2_deve_publicar_o_event_id_no_payload_e_na_correlacao() {
++    Fixture fixture;
++    infrastructure::S2EventHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    handler("ods.s2.event", s2_event(kEventUuid));
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("event_id") == kEventUuid);
++    ODS_CHECK(clip->correlationId && *clip->correlationId == kEventUuid);
++}
++
++// 6c: event_id "ausente em capturas pedidas sem evento". Antes o clipe era
++// gravado com o proprio clip_id no lugar do event_id, e o clip.query.reply
++// devolvia esse valor como se fosse um evento.
++void test_captura_sem_evento_deve_sair_com_event_id_null_no_clipe_e_na_consulta() {
++    Fixture fixture;
++    fixture.useCase->setRetentionPolicy(domain::RetentionPolicy(std::chrono::hours(24 * 7)));
++    infrastructure::CaptureCommandHandler capture(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    capture("ods.s4.capture.command", capture_command("CLIP"));
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("event_id").is_null());
++    const std::string clipId = clip->payload.at("clip_id").get<std::string>();
++    const auto stored = fixture.repository->findById(clipId);
++    ODS_CHECK(stored.has_value() && stored->eventId().empty());
++
++    infrastructure::ClipQueryHandler query(fixture.repository, fixture.transport);
++    query("ods.s4.clip.query", clip_query({{"clip_id", clipId}}));
++    const auto* reply = fixture.transport->find("ods.s4.clip.query.reply");
++    ODS_CHECK(reply != nullptr);
++    ODS_CHECK(reply->payload.at("clips").size() == 1u);
++    ODS_CHECK(reply->payload.at("clips")[0].at("event_id").is_null());
++}
++
++void test_captura_com_evento_deve_publicar_o_event_id_e_ser_achada_por_ele() {
++    Fixture fixture;
++    fixture.useCase->setRetentionPolicy(domain::RetentionPolicy(std::chrono::hours(24 * 7)));
++    infrastructure::CaptureCommandHandler capture(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    auto command = capture_command("CLIP");
++    command.payload["event_id"] = kEventUuid;
++    capture("ods.s4.capture.command", command);
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("event_id") == kEventUuid);
++    ODS_CHECK(clip->correlationId && *clip->correlationId == command.messageId);
++    // Copia antes de publicar de novo: o vetor de mensagens pode realocar.
++    const std::string clipId = clip->payload.at("clip_id").get<std::string>();
++
++    infrastructure::ClipQueryHandler query(fixture.repository, fixture.transport);
++    query("ods.s4.clip.query", clip_query({{"event_id", kEventUuid}}));
++    const auto* reply = fixture.transport->find("ods.s4.clip.query.reply");
++    ODS_CHECK(reply != nullptr);
++    ODS_CHECK(reply->payload.at("clips").size() == 1u);
++    ODS_CHECK(reply->payload.at("clips")[0].at("event_id") == kEventUuid);
++    ODS_CHECK(reply->payload.at("clips")[0].at("clip_id") == clipId);
++}
++
++// Capturas sem evento ficam com event_id vazio: {"event_id": ""} nao pode
++// virar "liste todas elas".
++void test_clip_query_com_event_id_vazio_deve_ser_consulta_invalida() {
++    Fixture fixture;
++    const auto now = std::chrono::system_clock::now();
++    fixture.repository->save(domain::MediaClip(
++        "sem-evento", "", "/data/media/sem-evento.mp4", "h",
++        domain::TimeWindow(now - std::chrono::seconds(10), now), true, false, now, {},
++        domain::MediaKind::VideoClip, now + std::chrono::hours(1)));
++    infrastructure::ClipQueryHandler handler(fixture.repository, fixture.transport);
++    handler("ods.s4.clip.query", clip_query({{"event_id", ""}}));
++
++    const auto* reply = fixture.transport->find("ods.s4.clip.query.reply");
++    ODS_CHECK(reply != nullptr);
++    ODS_CHECK(reply->payload.at("status") == "ERROR");
++    ODS_CHECK(reply->payload.at("error").at("code") == "INVALID_QUERY");
++    ODS_CHECK(!reply->payload.contains("clips"));
++}
++
++// O envelope que a rota HTTP publica: sem captured_at informado vale o inicio
++// da janela; correlation_id vazio fica fora do envelope.
++void test_envelope_de_clipe_deve_seguir_o_perfil_de_evento_da_6c() {
++    const auto now = std::chrono::time_point_cast<std::chrono::milliseconds>(
++        std::chrono::system_clock::now());
++    const domain::MediaClip clip(
++        "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f", "", "/data/media/x.mp4", "h",
++        domain::TimeWindow(now - std::chrono::seconds(10), now), true, false, now, {},
++        domain::MediaKind::VideoClip, now + std::chrono::hours(1));
++
++    const auto envelope = infrastructure::clip_event_envelope(clip, {"cam0", "exec-demo-1", "", std::nullopt});
++    ODS_CHECK(envelope.messageType == "event");
++    ODS_CHECK(envelope.schema == "ods.s4.clip");
++    ODS_CHECK(envelope.producer == "S4");
++    ODS_CHECK(infrastructure::is_uuid(envelope.messageId));
++    ODS_CHECK(envelope.sourceId && *envelope.sourceId == "cam0");
++    ODS_CHECK(envelope.sessionId && infrastructure::is_uuid(*envelope.sessionId));
++    ODS_CHECK(envelope.sequence.has_value());
++    ODS_CHECK(!envelope.correlationId.has_value());
++    ODS_CHECK(envelope.capturedAt &&
++              *envelope.capturedAt == application::to_iso8601(now - std::chrono::seconds(10)));
++    ODS_CHECK(envelope.payload.at("event_id").is_null());
++    ODS_CHECK(envelope.payload.at("clip_id") == clip.clipId());
++}
++
++// ----------------------------------------- janela no instante + fila (A3/A2)
++
++std::string iso_at(const FakeCaptureBuffer& buffer, double captureSeconds) {
++    return application::to_iso8601(buffer.toWallClock(
++        static_cast<Nanoseconds>(captureSeconds * static_cast<double>(kSecond))));
++}
++
++infrastructure::B3Envelope s2_event_started_at(const std::string& eventId, const std::string& startedAt) {
++    auto envelope = s2_event(eventId);
++    envelope.payload["started_at"] = startedAt;
++    return envelope;
++}
++
++// Antes: a janela era o quadro mais recente quando o evento CHEGAVA. Agora e
++// [started_at - 5 s, started_at + 5 s], o instante em que o S2 viu o evento.
++void test_clip_do_s2_deve_cobrir_o_instante_do_evento_e_nao_o_quadro_mais_recente() {
++    Fixture fixture;
++    infrastructure::S2EventHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    handler("ods.s2.event", s2_event_started_at(kEventUuid, iso_at(*fixture.capture, 995.0)));
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("start_at") == iso_at(*fixture.capture, 990.0));
++    ODS_CHECK(clip->payload.at("end_at") == iso_at(*fixture.capture, 1000.0));
++}
++
++// O consumidor comeca em "earliest": o historico do topico nao vira clipe.
++void test_evento_do_s2_antigo_demais_nao_deve_virar_clipe() {
++    Fixture fixture;
++    infrastructure::S2EventHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    const auto fiveMinutesAgo = application::to_iso8601(
++        std::chrono::system_clock::now() - std::chrono::minutes(5));
++    handler("ods.s2.event", s2_event_started_at("evt-velho", fiveMinutesAgo));
++
++    ODS_CHECK(fixture.transport->find("ods.s4.clip") == nullptr);
++    ODS_CHECK(fixture.capture->extractions == 0);
++    ODS_CHECK(fixture.repository->findByEventId("evt-velho").empty());
++}
++
++// Fonte viva e evento que ja saiu do buffer: descarta na hora, sem extrair.
++void test_evento_do_s2_fora_do_buffer_deve_ser_descartado_sem_esperar() {
++    Fixture fixture;
++    infrastructure::S2CaptureOptions options;
++    options.maxEventAgeSeconds = 1000.0;  // isola a regra do buffer da regra de idade
++    infrastructure::S2EventHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test",
++        nullptr, options);
++    handler("ods.s2.event", s2_event_started_at("evt-expulso", iso_at(*fixture.capture, 900.0)));
++
++    ODS_CHECK(fixture.transport->find("ods.s4.clip") == nullptr);
++    ODS_CHECK(fixture.capture->extractions == 0);
++}
++
++// Replay encerrado (a VM): o instante do evento nao existe no buffer, e o
++// unico video disponivel e o final. O clipe sai ancorado nele, sem esperar.
++void test_fonte_parada_deve_ancorar_o_clipe_no_quadro_mais_recente() {
++    Fixture fixture;
++    fixture.capture->stalled = true;
++    infrastructure::S2EventHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    handler("ods.s2.event", s2_event_started_at(kEventUuid, iso_at(*fixture.capture, 1030.0)));
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("start_at") == iso_at(*fixture.capture, 995.0));
++    ODS_CHECK(clip->payload.at("end_at") == iso_at(*fixture.capture, 1005.0));
++}
++
++// 6c: at e o "instante da imagem". Antes era ignorado (a foto do A2 saiu 26 s
++// depois da leitura do cracha).
++void test_snapshot_deve_ser_do_instante_at_do_comando() {
++    Fixture fixture;
++    infrastructure::CaptureCommandHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    auto command = capture_command("SNAPSHOT");
++    command.payload["at"] = iso_at(*fixture.capture, 992.0);
++    handler("ods.s4.capture.command", command);
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("start_at") == iso_at(*fixture.capture, 991.5));
++    ODS_CHECK(clip->payload.at("end_at") == iso_at(*fixture.capture, 992.5));
++}
++
++void test_clipe_do_comando_deve_cobrir_start_at_ate_end_at() {
++    Fixture fixture;
++    infrastructure::CaptureCommandHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    auto command = capture_command("CLIP");
++    command.payload["start_at"] = iso_at(*fixture.capture, 993.0);
++    command.payload["end_at"] = iso_at(*fixture.capture, 998.0);
++    handler("ods.s4.capture.command", command);
++
++    const auto* clip = fixture.transport->find("ods.s4.clip");
++    ODS_CHECK(clip != nullptr);
++    ODS_CHECK(clip->payload.at("start_at") == iso_at(*fixture.capture, 993.0));
++    ODS_CHECK(clip->payload.at("end_at") == iso_at(*fixture.capture, 998.0));
++}
++
++// Instante que ja saiu do buffer: UMA resposta ERROR na hora, sem prometer
++// um clip_id que nunca vai existir.
++void test_comando_fora_do_buffer_deve_responder_out_of_buffer_na_hora() {
++    Fixture fixture;
++    infrastructure::CaptureCommandHandler handler(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test");
++    auto command = capture_command("SNAPSHOT");
++    command.payload["at"] = iso_at(*fixture.capture, 900.0);
++    handler("ods.s4.capture.command", command);
++
++    ODS_CHECK(fixture.transport->count("ods.s4.capture.reply") == 1u);
++    const auto* reply = fixture.transport->find("ods.s4.capture.reply");
++    ODS_CHECK(reply->payload.at("status") == "ERROR");
++    ODS_CHECK(reply->payload.at("error").at("code") == "OUT_OF_BUFFER");
++    ODS_CHECK(fixture.transport->find("ods.s4.clip") == nullptr);
++    ODS_CHECK(fixture.capture->extractions == 0);
++}
++
++// O problema do A3: com a extracao presa (esperando o pos-evento), a consulta
++// tem de ser respondida mesmo assim, e o capture.reply tem de sair na hora.
++void test_consulta_deve_ser_respondida_enquanto_uma_extracao_esta_presa() {
++    Fixture fixture;
++    std::promise<void> open;
++    fixture.capture->gate = open.get_future().share();
++    auto worker = std::make_shared<infrastructure::ExtractionWorker>();
++    infrastructure::S2EventHandler s2(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test", worker);
++    infrastructure::CaptureCommandHandler capture(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test", worker);
++    infrastructure::ClipQueryHandler query(fixture.repository, fixture.transport);
++
++    // Os handlers voltam na hora, mesmo com a extracao presa no portao.
++    s2("ods.s2.event", s2_event(kEventUuid));
++    capture("ods.s4.capture.command", capture_command("CLIP"));
++    query("ods.s4.clip.query", clip_query({{"event_id", kEventUuid}}));
++
++    ODS_CHECK(fixture.transport->count("ods.s4.clip.query.reply") == 1u);
++    ODS_CHECK(fixture.transport->count("ods.s4.capture.reply") == 1u);
++    ODS_CHECK(fixture.transport->count("ods.s4.clip") == 0u);
++
++    open.set_value();
++    worker->waitIdle();
++    ODS_CHECK(fixture.transport->count("ods.s4.clip") == 2u);
++    ODS_CHECK(fixture.repository->findByEventId(kEventUuid).size() == 1u);
++    worker->stop();
++}
++
++// O mesmo evento duas vezes antes de o primeiro clipe existir: a fila serial
++// grava um clipe so.
++void test_evento_repetido_na_fila_deve_gerar_um_clipe_so() {
++    Fixture fixture;
++    std::promise<void> open;
++    fixture.capture->gate = open.get_future().share();
++    auto worker = std::make_shared<infrastructure::ExtractionWorker>();
++    infrastructure::S2EventHandler s2(
++        fixture.useCase, fixture.repository, fixture.transport, "cam0", "/tmp/s4_handler_test", worker);
++
++    s2("ods.s2.event", s2_event(kEventUuid));
++    s2("ods.s2.event", s2_event(kEventUuid));
++    open.set_value();
++    worker->waitIdle();
++
++    ODS_CHECK(fixture.repository->findByEventId(kEventUuid).size() == 1u);
++    ODS_CHECK(fixture.transport->count("ods.s4.clip") == 1u);
++    worker->stop();
++}
++
++void test_fila_deve_recusar_pedido_quando_cheia_ou_parada() {
++    std::promise<void> open;
++    auto gate = open.get_future().share();
++    infrastructure::ExtractionWorker worker(1);
++    ODS_CHECK(worker.submit([gate] { gate.wait(); }));   // em execucao
++    while (worker.pending() != 0u) std::this_thread::yield();
++    ODS_CHECK(worker.submit([] {}));                       // ocupa a unica vaga
++    ODS_CHECK(!worker.submit([] {}));                      // cheia
++    open.set_value();
++    worker.waitIdle();
++    worker.stop();
++    ODS_CHECK(!worker.submit([] {}));                      // parada
++}
++
++void test_deve_ler_instantes_iso_8601_da_6c() {
++    using application::from_iso8601;
++    const auto utc = from_iso8601("2026-12-02T13:58:28.634Z");
++    ODS_CHECK(utc && application::to_iso8601(*utc) == "2026-12-02T13:58:28.634Z");
++    const auto brasilia = from_iso8601("2026-12-02T10:58:28.634-03:00");
++    ODS_CHECK(brasilia && *brasilia == *utc);
++    ODS_CHECK(from_iso8601("2026-12-02T13:58:28Z").has_value());
++    ODS_CHECK(!from_iso8601("2026-12-02 13:58:28Z").has_value());
++    ODS_CHECK(!from_iso8601("ontem").has_value());
++    ODS_CHECK(!from_iso8601("2026-12-02T13:58:28").has_value());
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -322,6 +665,22 @@ int main() {
+     test_clip_query_deve_responder_o_descritor_gravado_quando_clipe_estiver_no_prazo();
+     test_clip_query_deve_responder_lista_vazia_quando_clipe_expirou_ou_foi_expurgado();
+     test_deve_avisar_o_expurgo_quando_um_clipe_novo_for_salvo();
++    test_evento_do_s2_deve_publicar_o_event_id_no_payload_e_na_correlacao();
++    test_captura_sem_evento_deve_sair_com_event_id_null_no_clipe_e_na_consulta();
++    test_captura_com_evento_deve_publicar_o_event_id_e_ser_achada_por_ele();
++    test_clip_query_com_event_id_vazio_deve_ser_consulta_invalida();
++    test_envelope_de_clipe_deve_seguir_o_perfil_de_evento_da_6c();
++    test_clip_do_s2_deve_cobrir_o_instante_do_evento_e_nao_o_quadro_mais_recente();
++    test_evento_do_s2_antigo_demais_nao_deve_virar_clipe();
++    test_evento_do_s2_fora_do_buffer_deve_ser_descartado_sem_esperar();
++    test_fonte_parada_deve_ancorar_o_clipe_no_quadro_mais_recente();
++    test_snapshot_deve_ser_do_instante_at_do_comando();
++    test_clipe_do_comando_deve_cobrir_start_at_ate_end_at();
++    test_comando_fora_do_buffer_deve_responder_out_of_buffer_na_hora();
++    test_consulta_deve_ser_respondida_enquanto_uma_extracao_esta_presa();
++    test_evento_repetido_na_fila_deve_gerar_um_clipe_so();
++    test_fila_deve_recusar_pedido_quando_cheia_ou_parada();
++    test_deve_ler_instantes_iso_8601_da_6c();
+     std::cout << "All S4 B3 handler tests passed successfully!\n";
+     return 0;
+ }
+diff --git a/include/s4/infrastructure/b3_bus/capture_window_planner.hpp b/include/s4/infrastructure/b3_bus/capture_window_planner.hpp
+new file mode 100644
+index 0000000..987c4dd
+--- /dev/null
++++ b/include/s4/infrastructure/b3_bus/capture_window_planner.hpp
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <chrono>
++#include <optional>
++#include <string>
++
++#include <nlohmann/json.hpp>
++
++#include "s4/application/services/capture_buffer_reader.hpp"
++#include "s4/domain/value_objects/capture_window.hpp"
++
++namespace ods::s4::infrastructure {
++
++using WallClock = std::chrono::system_clock::time_point;
++
++// A janela de captura de um evento do S2 ou de um comando, decidida ANTES da
++// extracao e sem esperar nada. E aqui (e so aqui, nos handlers do barramento)
++// que o instante pedido — started_at, at, start_at/end_at — vira capture_ts.
++struct PlannedWindow {
++    domain::CaptureWindow window;
++    // A fonte parou (o replay de teste da nuvem) e o instante pedido nao
++    // existe no buffer: a janela foi ancorada no quadro mais recente, o unico
++    // video disponivel. Quem chama registra isso no log.
++    bool anchoredAtNewestFrame{false};
++};
++
++// [instante - pre, instante + post]. Sem instante, usa o quadro mais recente
++// (o comportamento anterior a esta correcao).
++//
++// Lanca domain::WindowNotInBufferError (OUT_OF_BUFFER) na hora quando o buffer
++// esta vazio ou a janela ja foi expulsa — com a fonte viva. Com a fonte
++// parada, ancora no quadro mais recente em vez de recusar.
++PlannedWindow plan_window_around(
++    const application::ICaptureBufferReader& buffer,
++    std::optional<WallClock> instant,
++    double preSeconds,
++    double postSeconds
++);
++
++// Janela explicita [inicio, fim] (start_at/end_at de um comando CLIP). Mesmas
++// regras de recusa e de fonte parada. Lanca domain::InvalidTimeWindowError se
++// o fim nao vier depois do inicio.
++PlannedWindow plan_window_between(
++    const application::ICaptureBufferReader& buffer,
++    WallClock start,
++    WallClock end
++);
++
++// payload[key] como instante ISO-8601; nullopt se ausente, nulo ou ilegivel.
++std::optional<WallClock> instant_field(const nlohmann::json& payload, const char* key);
++
++// Segundos entre um published_at ISO-8601 e agora (para o log de diagnostico);
++// nullopt se o texto for ilegivel.
++std::optional<double> seconds_since(const std::string& isoTimestamp);
++
++} // namespace ods::s4::infrastructure
+diff --git a/include/s4/infrastructure/b3_bus/extraction_worker.hpp b/include/s4/infrastructure/b3_bus/extraction_worker.hpp
+new file mode 100644
+index 0000000..7daeeb6
+--- /dev/null
++++ b/include/s4/infrastructure/b3_bus/extraction_worker.hpp
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include <condition_variable>
++#include <cstddef>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
++
++namespace ods::s4::infrastructure {
++
++// Executa as extracoes de clipe FORA da thread do consumidor Kafka.
++//
++// Antes, o mesmo consumidor que le ods.s4.clip.query esperava a janela
++// pos-evento de cada ods.s2.event (ate 20 s) e de cada capture.command (ate
++// 10 s): numa rajada de eventos as consultas ficavam minutos na fila e
++// expiravam do lado de quem perguntou. Agora os handlers so validam,
++// respondem o que da para responder na hora e enfileiram a extracao aqui.
++//
++// Uma thread so, de proposito: as extracoes saem na ordem em que os pedidos
++// chegaram, a deduplicacao por event_id (S2) continua valendo sem corrida, e
++// a janela de cada evento ja esta no buffer quando a vez dela chega.
++//
++// O offset do Kafka e confirmado quando o pedido entra na fila. Um S4 que
++// cai com pedidos pendentes perde esses pedidos — como perderia o proprio
++// buffer de RAM, onde estava o video deles.
++class ExtractionWorker {
++public:
++    using Job = std::function<void()>;
++
++    explicit ExtractionWorker(std::size_t maxPending = 256);
++    ~ExtractionWorker();
++
++    ExtractionWorker(const ExtractionWorker&) = delete;
++    ExtractionWorker& operator=(const ExtractionWorker&) = delete;
++
++    // Enfileira. Devolve false (e nao enfileira) com a fila cheia ou depois
++    // de stop(): quem chama decide como avisar.
++    [[nodiscard]] bool submit(Job job);
++
++    // Para de aceitar, termina a extracao em curso e descarta as pendentes.
++    // Idempotente.
++    void stop();
++
++    // Bloqueia ate a fila esvaziar e nenhuma extracao estar rodando (testes).
++    void waitIdle();
++
++    [[nodiscard]] std::size_t pending() const;
++
++private:
++    void run();
++
++    mutable std::mutex m_mutex;
++    std::condition_variable m_hasWork;
++    std::condition_variable m_idle;
++    std::deque<Job> m_jobs;
++    std::size_t m_maxPending;
++    bool m_stopping{false};
++    bool m_busy{false};
++    std::thread m_thread;
++};
++
++} // namespace ods::s4::infrastructure
+diff --git a/src/infrastructure/b3_bus/capture_window_planner.cpp b/src/infrastructure/b3_bus/capture_window_planner.cpp
+new file mode 100644
+index 0000000..9baa699
+--- /dev/null
++++ b/src/infrastructure/b3_bus/capture_window_planner.cpp
+@@ -0,0 +1,90 @@
++#include "s4/infrastructure/b3_bus/capture_window_planner.hpp"
++
++#include "s4/application/dtos/iso_time_utils.hpp"
++#include "s4/domain/errors/domain_error.hpp"
++
++namespace ods::s4::infrastructure {
++
++namespace {
++
++using domain::CaptureWindow;
++using domain::Nanoseconds;
++
++// Decide entre a janela pedida, a recusa imediata e o quadro mais recente.
++// fallbackPre/fallbackPost dao a forma da janela ancorada no quadro mais
++// recente quando a fonte parou.
++PlannedWindow settle(
++    const application::ICaptureBufferReader& buffer,
++    const domain::BufferStats& stats,
++    const CaptureWindow& requested,
++    double fallbackPre,
++    double fallbackPost
++) {
++    const bool overlapsBuffer = requested.endNs() >= stats.oldestCaptureTsNs &&
++                                requested.startNs() <= stats.newestCaptureTsNs;
++    if (!overlapsBuffer && buffer.sourceStalled()) {
++        return {CaptureWindow::around(stats.newestCaptureTsNs, fallbackPre, fallbackPost), true};
++    }
++    if (requested.endNs() < stats.oldestCaptureTsNs) {
++        throw domain::WindowNotInBufferError(
++            "the requested instant is no longer in the ring buffer (window ends " +
++            std::to_string(static_cast<double>(stats.oldestCaptureTsNs - requested.endNs()) /
++                           domain::kNanosecondsPerSecond) +
++            " s before the oldest frame)");
++    }
++    // Fim alem do quadro mais recente com a fonte viva: o pos-evento ainda
++    // esta sendo capturado. O limite de post_s e checado na extracao.
++    return {requested, false};
++}
++
++domain::BufferStats require_frames(const application::ICaptureBufferReader& buffer) {
++    const domain::BufferStats stats = buffer.bufferStats();
++    if (!stats.hasFrames) {
++        throw domain::WindowNotInBufferError("the ring buffer has no frames yet");
++    }
++    return stats;
++}
++
++} // namespace
++
++PlannedWindow plan_window_around(
++    const application::ICaptureBufferReader& buffer,
++    std::optional<WallClock> instant,
++    double preSeconds,
++    double postSeconds
++) {
++    const domain::BufferStats stats = require_frames(buffer);
++    if (!instant) {
++        return {CaptureWindow::around(stats.newestCaptureTsNs, preSeconds, postSeconds), false};
++    }
++    const Nanoseconds center = buffer.toCaptureTsNs(*instant);
++    return settle(buffer, stats, CaptureWindow::around(center, preSeconds, postSeconds),
++                  preSeconds, postSeconds);
++}
++
++PlannedWindow plan_window_between(
++    const application::ICaptureBufferReader& buffer,
++    WallClock start,
++    WallClock end
++) {
++    const domain::BufferStats stats = require_frames(buffer);
++    const CaptureWindow requested(buffer.toCaptureTsNs(start), buffer.toCaptureTsNs(end));
++    return settle(buffer, stats, requested, requested.durationSeconds(), 0.0);
++}
++
++std::optional<WallClock> instant_field(const nlohmann::json& payload, const char* key) {
++    if (!payload.is_object() || !payload.contains(key) || !payload[key].is_string()) {
++        return std::nullopt;
++    }
++    return application::from_iso8601(payload[key].get<std::string>());
++}
++
++std::optional<double> seconds_since(const std::string& isoTimestamp) {
++    const auto then = application::from_iso8601(isoTimestamp);
++    if (!then) {
++        return std::nullopt;
++    }
++    return std::chrono::duration<double>(std::chrono::system_clock::now() - *then).count();
++}
++
++} // namespace ods::s4::infrastructure
+diff --git a/src/infrastructure/b3_bus/extraction_worker.cpp b/src/infrastructure/b3_bus/extraction_worker.cpp
+new file mode 100644
+index 0000000..3b7e567
+--- /dev/null
++++ b/src/infrastructure/b3_bus/extraction_worker.cpp
+@@ -0,0 +1,91 @@
++#include "s4/infrastructure/b3_bus/extraction_worker.hpp"
++
++#include <exception>
++#include <iostream>
++#include <utility>
++
++namespace ods::s4::infrastructure {
++
++ExtractionWorker::ExtractionWorker(std::size_t maxPending)
++    : m_maxPending(maxPending == 0 ? 1 : maxPending),
++      m_thread([this] { run(); }) {}
++
++ExtractionWorker::~ExtractionWorker() {
++    stop();
++}
++
++bool ExtractionWorker::submit(Job job) {
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (m_stopping || m_jobs.size() >= m_maxPending) {
++            return false;
++        }
++        m_jobs.push_back(std::move(job));
++    }
++    m_hasWork.notify_one();
++    return true;
++}
++
++void ExtractionWorker::stop() {
++    std::size_t dropped = 0;
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (m_stopping) {
++            return;
++        }
++        m_stopping = true;
++        dropped = m_jobs.size();
++        m_jobs.clear();
++    }
++    m_hasWork.notify_all();
++    m_idle.notify_all();
++    if (m_thread.joinable()) {
++        m_thread.join();
++    }
++    if (dropped > 0) {
++        std::cerr << "[S4] extraction worker stopped; " << dropped
++                  << " pending capture(s) dropped" << std::endl;
++    }
++}
++
++void ExtractionWorker::waitIdle() {
++    std::unique_lock<std::mutex> lock(m_mutex);
++    m_idle.wait(lock, [this] { return m_stopping || (m_jobs.empty() && !m_busy); });
++}
++
++std::size_t ExtractionWorker::pending() const {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    return m_jobs.size();
++}
++
++void ExtractionWorker::run() {
++    for (;;) {
++        Job job;
++        {
++            std::unique_lock<std::mutex> lock(m_mutex);
++            m_hasWork.wait(lock, [this] { return m_stopping || !m_jobs.empty(); });
++            if (m_stopping) {
++                return;
++            }
++            job = std::move(m_jobs.front());
++            m_jobs.pop_front();
++            m_busy = true;
++        }
++        try {
++            job();
++        } catch (const std::exception& error) {
++            // Os handlers ja tratam os erros que conhecem; isto e a rede de
++            // seguranca para a thread nao morrer com a fila cheia de pedidos.
++            std::cerr << "[S4] capture failed: " << error.what() << std::endl;
++        } catch (...) {
++            std::cerr << "[S4] capture failed with an unknown error" << std::endl;
++        }
++        {
++            std::lock_guard<std::mutex> lock(m_mutex);
++            m_busy = false;
++        }
++        m_idle.notify_all();
++    }
++}
++
++} // namespace ods::s4::infrastructure

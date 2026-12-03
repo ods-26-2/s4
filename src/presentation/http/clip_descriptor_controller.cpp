@@ -20,6 +20,7 @@ std::optional<application::ClipDescriptorDTO> ClipDescriptorController::getClipD
     const auto& clip = *clipOpt;
     application::ClipDescriptorDTO dto;
     dto.clipId = clip.clipId();
+    dto.eventId = clip.eventId();
     dto.fileUri = clip.filePath();
     dto.startTimeIso = application::to_iso8601(clip.timeWindow().startTime());
     dto.endTimeIso = application::to_iso8601(clip.timeWindow().endTime());

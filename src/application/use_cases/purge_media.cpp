@@ -106,6 +106,8 @@ bool PurgeMediaUseCase::isFileHeldByClipOutside(
     const std::vector<domain::PurgeCandidate>& candidates,
     const domain::MediaClip& clip
 ) const {
+    // Sem evento o arquivo e nomeado pelo clip_id: ninguem mais o divide.
+    if (clip.eventId().empty()) return false;
     for (const auto& sibling : m_repository->findByEventId(clip.eventId())) {
         if (!sibling.isRetained() || sibling.filePath() != clip.filePath()) continue;
         const bool isCandidate = std::any_of(candidates.begin(), candidates.end(),
@@ -188,6 +190,7 @@ domain::FileOutcome PurgeMediaUseCase::releaseFile(const domain::MediaClip& clip
 // dois clipes apontando para UM arquivo. Apagar pelo clipe antigo destruiria a
 // midia do novo — que pode estar travado para auditoria.
 bool PurgeMediaUseCase::isFileSharedWithRetainedClip(const domain::MediaClip& clip) const {
+    if (clip.eventId().empty()) return false;
     for (const auto& sibling : m_repository->findByEventId(clip.eventId())) {
         const bool isOtherClip = sibling.clipId() != clip.clipId();
         if (isOtherClip && sibling.isRetained() && sibling.filePath() == clip.filePath()) {

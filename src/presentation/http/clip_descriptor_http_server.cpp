@@ -20,6 +20,7 @@
 #include <exception>
 #include <filesystem>
 #include <iomanip>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -289,6 +290,12 @@ std::string to_json(const application::ClipDescriptorDTO& dto) {
     std::ostringstream out;
     out << "{\n";
     out << "  \"clip_id\": \"" << json_escape(dto.clipId) << "\",\n";
+    // Mesmo campo e mesma regra do payload de ods.s4.clip: null sem evento.
+    if (dto.eventId.empty()) {
+        out << "  \"event_id\": null,\n";
+    } else {
+        out << "  \"event_id\": \"" << json_escape(dto.eventId) << "\",\n";
+    }
     out << "  \"file_uri\": \"" << json_escape(dto.fileUri) << "\",\n";
     out << "  \"start_time\": \"" << json_escape(dto.startTimeIso) << "\",\n";
     out << "  \"end_time\": \"" << json_escape(dto.endTimeIso) << "\",\n";
@@ -328,10 +335,25 @@ struct ClipDescriptorHttpServer::Impl {
     std::shared_ptr<ClipDescriptorController> controller;
     std::shared_ptr<application::ExtractClipUseCase> clipUseCase;
     std::string mediaDir;
+    ClipDescriptorHttpServer::ClipCreatedHandler onClipCreated;
     httplib::Server server;
     std::thread thread;
     std::atomic<bool> running{false};
     int boundPort{0};
+
+    // O clipe ja esta gravado quando o aviso sai: um erro ao anuncia-lo vai
+    // para o log, e a resposta HTTP continua sendo 201.
+    void notifyClipCreated(const domain::MediaClip& clip) const {
+        if (!onClipCreated) {
+            return;
+        }
+        try {
+            onClipCreated(clip);
+        } catch (const std::exception& error) {
+            std::cerr << "[S4] clip " << clip.clipId()
+                      << " saved, but announcing it failed: " << error.what() << '\n';
+        }
+    }
 };
 
 ClipDescriptorHttpServer::ClipDescriptorHttpServer(
@@ -521,6 +543,7 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
                         const auto clip = m_impl->clipUseCase->executeCaptureWindow(
                             eventId, window, outputPath, kCaptureWindowWaitTimeoutSeconds
                         );
+                        m_impl->notifyClipCreated(clip);
                         const auto descriptor = m_impl->controller->getClipDescriptor(clip.clipId());
                         response.status = 201;
                         response.set_content(
@@ -548,6 +571,7 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
 
                     const domain::TimeWindow timeWindow(start, end);
                     const auto clip = m_impl->clipUseCase->execute(eventId, timeWindow, outputPath);
+                    m_impl->notifyClipCreated(clip);
                     const auto descriptor = m_impl->controller->getClipDescriptor(clip.clipId());
                     response.status = 201;
                     response.set_content(to_json(*descriptor), "application/json; charset=utf-8");
@@ -583,6 +607,10 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
 
 ClipDescriptorHttpServer::~ClipDescriptorHttpServer() {
     stop();
+}
+
+void ClipDescriptorHttpServer::setOnClipCreated(ClipCreatedHandler handler) {
+    m_impl->onClipCreated = std::move(handler);
 }
 
 bool ClipDescriptorHttpServer::bind(int port) {

@@ -37,6 +37,10 @@ struct RingBufferConfig {
     // instante mais recente do buffer e recusada com OUT_OF_BUFFER, em vez de
     // prender o chamador esperando. Mantido <= o teto de espera da API REST.
     double maxPostSeconds{10.0};
+    // Sem quadro novo por mais que isto, a fonte e considerada PARADA (replay
+    // que chegou ao fim, camera que caiu): ninguem vai trazer o pos-evento, e
+    // esperar por ele so prenderia quem pediu o clipe ate o timeout.
+    double stalledSourceSeconds{2.0};
     // O que as regras da build exigem do buffer (item 5 do S4.1). Ausente = a
     // build nao declarou as regras e a fachada nao tem como validar; presente,
     // a fachada recusa subir com uma janela menor que a exigida.
