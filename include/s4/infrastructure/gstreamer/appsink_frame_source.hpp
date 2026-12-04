@@ -85,6 +85,25 @@ public:
     void stop() override;
     [[nodiscard]] bool isRunning() const override;
 
+    // --- controle de reprodução (replay controlado pelo P6) -----------------
+    // Chamadas seguras de qualquer thread enquanto o pipeline existir. O
+    // capture_ts continua sendo o tempo da fonte; o ring buffer e quem traduz
+    // para o relogio de parede.
+
+    // Posiciona no tempo de midia (ns). Usa seek FLUSH|KEY_UNIT para o trecho
+    // seguinte comecar em keyframe.
+    bool seekTo(domain::Nanoseconds positionNs);
+
+    // PAUSED congela a leitura sem destruir o pipeline; PLAYING retoma.
+    void setPaused(bool paused);
+
+    // Velocidade de reproducao (1.0 = tempo real). Recria o seek com a taxa
+    // nova, mantendo a posicao corrente.
+    bool setRate(double rate);
+
+    // Liga/desliga a repeticao ao chegar ao EOS.
+    void setLoop(bool loop);
+
     [[nodiscard]] const std::string& pipelineDescription() const noexcept {
         return m_pipelineDescription;
     }

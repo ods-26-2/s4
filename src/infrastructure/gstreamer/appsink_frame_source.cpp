@@ -121,6 +121,7 @@ struct GStreamerAppsinkFrameSource::Impl {
     std::string sessionId;
     std::atomic<bool> loopReplay{false};
     std::atomic<bool> relativeTimestamps{false};
+    std::atomic<double> currentRate{1.0};
     std::atomic<GstClockTime> loopOffset{0};
     std::atomic<GstClockTime> lastDts{0};
     std::atomic<GstClockTime> previousDts{0};
@@ -384,6 +385,63 @@ bool GStreamerAppsinkFrameSource::isRunning() const {
     return m_impl != nullptr && m_impl->pipeline != nullptr;
 }
 
+bool GStreamerAppsinkFrameSource::seekTo(domain::Nanoseconds positionNs) {
+    if (m_impl == nullptr || m_impl->pipeline == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_impl->loopMutex);
+    const gint64 position = positionNs < 0 ? 0 : static_cast<gint64>(positionNs);
+    return gst_element_seek(
+        m_impl->pipeline,
+        m_impl->currentRate.load(),
+        GST_FORMAT_TIME,
+        static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT),
+        GST_SEEK_TYPE_SET,
+        position,
+        GST_SEEK_TYPE_NONE,
+        static_cast<GstClockTime>(-1)
+    );
+}
+
+void GStreamerAppsinkFrameSource::setPaused(bool paused) {
+    if (m_impl == nullptr || m_impl->pipeline == nullptr) {
+        return;
+    }
+    gst_element_set_state(
+        m_impl->pipeline,
+        paused ? GST_STATE_PAUSED : GST_STATE_PLAYING
+    );
+}
+
+bool GStreamerAppsinkFrameSource::setRate(double rate) {
+    if (m_impl == nullptr || m_impl->pipeline == nullptr || rate <= 0.0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_impl->loopMutex);
+    m_impl->currentRate.store(rate);
+    gint64 position = 0;
+    if (!gst_element_query_position(m_impl->pipeline, GST_FORMAT_TIME, &position) ||
+        position < 0) {
+        position = 0;
+    }
+    return gst_element_seek(
+        m_impl->pipeline,
+        rate,
+        GST_FORMAT_TIME,
+        static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT),
+        GST_SEEK_TYPE_SET,
+        position,
+        GST_SEEK_TYPE_NONE,
+        static_cast<GstClockTime>(-1)
+    );
+}
+
+void GStreamerAppsinkFrameSource::setLoop(bool loop) {
+    if (m_impl != nullptr) {
+        m_impl->loopReplay.store(loop);
+    }
+}
+
 #else // sem GStreamer: os pipelines acima continuam disponiveis como texto
 
 struct GStreamerAppsinkFrameSource::Impl {};
@@ -408,6 +466,11 @@ void GStreamerAppsinkFrameSource::start(domain::FrameCallback) {
 void GStreamerAppsinkFrameSource::stop() {}
 
 bool GStreamerAppsinkFrameSource::isRunning() const { return false; }
+
+bool GStreamerAppsinkFrameSource::seekTo(domain::Nanoseconds) { return false; }
+void GStreamerAppsinkFrameSource::setPaused(bool) {}
+bool GStreamerAppsinkFrameSource::setRate(double) { return false; }
+void GStreamerAppsinkFrameSource::setLoop(bool) {}
 
 #endif
 

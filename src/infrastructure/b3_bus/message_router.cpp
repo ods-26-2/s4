@@ -15,6 +15,7 @@ void MessageRouter::start() {
     if (!m_transport) return;
     m_transport->subscribe("ods.s2.event", [this](auto t, auto e){ on_message(t,e); });
     m_transport->subscribe("ods.session.started", [this](auto t, auto e){ on_message(t,e); });
+    m_transport->subscribe("ods.p6.replay.state", [this](auto t, auto e){ on_message(t,e); });
     m_transport->subscribe("ods.s4.capture.command", [this](auto t, auto e){ on_message(t,e); });
     m_transport->subscribe("ods.s4.clip.query", [this](auto t, auto e){ on_message(t,e); });
     m_transport->start();

@@ -7,6 +7,8 @@
 #include "s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/clip_query_handler.hpp"
+#include "s4/infrastructure/b3_bus/handlers/p6_replay_handler.hpp"
+#include "s4/infrastructure/gstreamer/p6_replay_frame_source.hpp"
 #include "s4/application/use_cases/extract_clip.hpp"
 #include "s4/application/use_cases/purge_media.hpp"
 #include "s4/domain/strategies/disk_quota_fifo_strategy.hpp"
@@ -78,6 +80,12 @@ void print_usage(const char* program) {
                  "                    codificado pelo x264enc; captured_at e sessao oficiais\n"
                  "  --p4-shm SOCKET   S4.1/6c: NV12 cru de P4 via shmsink, codificado pelo\n"
                  "                    x264enc; sem metadados, a sessao vem do marcador\n"
+                 "  --p6-replay       fonte controlada pelo P6: recebe ods.session.started\n"
+                 "                    e ods.p6.replay.state e toca o MP4 do cenario\n"
+                 "  --replay-dir DIR  diretorio com <recording_id>.mp4 (ex.: /recordings,\n"
+                 "                    montado do bucket GCS)\n"
+                 "  --replay-cache-dir DIR  copia local dos MP4 (para seek rapido;\n"
+                 "                    padrao: vazio = toca direto do replay-dir)\n"
                  "  Fonte de video tambem por ambiente (flags tem precedencia):\n"
                  "    ODS_S4_SOURCE, ODS_S4_P4_SHM, ODS_S4_WIDTH, ODS_S4_HEIGHT, ODS_S4_FPS\n"
                  "  --width/--height/--fps  formato combinado com P4 (padrao: 1280x720@30)\n"
@@ -121,12 +129,14 @@ void print_usage(const char* program) {
 }
 
 // S4.1 — de onde vem o video.
-enum class CaptureInput { Synthetic, FileReplay, P4Fake, P4Shm };
+enum class CaptureInput { Synthetic, FileReplay, P4Fake, P4Shm, P6Replay };
 
 struct CaptureOptions {
     CaptureInput input{CaptureInput::Synthetic};
     std::string sourcePath;
     std::string p4ShmSocket;
+    std::string replayDir;
+    std::string replayCacheDir;
     bool replayRealtime{false};
     bool replayLoop{false};
     std::uint32_t width{1280};
@@ -402,17 +412,29 @@ int main(int argc, char* argv[]) {
     };
     const std::string envSource = read_env("ODS_S4_SOURCE");
     const std::string envP4Shm = read_env("ODS_S4_P4_SHM");
+    const std::string envP6Replay = read_env("ODS_S4_P6_REPLAY");
+    const std::string envReplayDir = read_env("ODS_S4_REPLAY_DIR");
+    const std::string envReplayCacheDir = read_env("ODS_S4_REPLAY_CACHE_DIR");
     if (!envSource.empty() && !envP4Shm.empty()) {
         std::cerr << "define only ODS_S4_SOURCE or ODS_S4_P4_SHM, not both\n";
         return 1;
     }
     try {
-        if (!envSource.empty()) {
+        if (!envP6Replay.empty() && envP6Replay != "0" &&
+            envP6Replay != "false" && envP6Replay != "FALSE") {
+            capture.input = CaptureInput::P6Replay;
+        } else if (!envSource.empty()) {
             capture.input = CaptureInput::FileReplay;
             capture.sourcePath = envSource;
         } else if (!envP4Shm.empty()) {
             capture.input = CaptureInput::P4Shm;
             capture.p4ShmSocket = envP4Shm;
+        }
+        if (!envReplayDir.empty()) {
+            capture.replayDir = envReplayDir;
+        }
+        if (!envReplayCacheDir.empty()) {
+            capture.replayCacheDir = envReplayCacheDir;
         }
         const std::string envWidth = read_env("ODS_S4_WIDTH");
         const std::string envHeight = read_env("ODS_S4_HEIGHT");
@@ -459,6 +481,12 @@ int main(int argc, char* argv[]) {
             } else if (read_value("--p4-shm")) {
                 capture.input = CaptureInput::P4Shm;
                 capture.p4ShmSocket = argv[i];
+            } else if (argument == "--p6-replay") {
+                capture.input = CaptureInput::P6Replay;
+            } else if (read_value("--replay-dir")) {
+                capture.replayDir = argv[i];
+            } else if (read_value("--replay-cache-dir")) {
+                capture.replayCacheDir = argv[i];
             } else if (read_value("--width")) {
                 capture.width = static_cast<std::uint32_t>(std::stoul(argv[i]));
             } else if (read_value("--height")) {
@@ -595,6 +623,7 @@ int main(int argc, char* argv[]) {
 
     std::unique_ptr<ods::s4::domain::IFrameSource> frameSource;
     std::string sessionId;
+    ods::s4::infrastructure::P6ReplayFrameSource* p6ReplaySource = nullptr;
 #if ODS_S4_WITH_GSTREAMER
     // Ponteiro de quem entrega quadros de P4; a fachada e dona da fonte.
     ods::s4::infrastructure::P4RawFrameEncoderSource* p4Source = nullptr;
@@ -617,6 +646,49 @@ int main(int argc, char* argv[]) {
         }
 #else
         std::cerr << "--p4-fake/--p4-shm require GStreamer; rebuild with -DODS_S4_WITH_GSTREAMER=ON\n";
+        return 1;
+#endif
+    } else if (capture.input == CaptureInput::P6Replay) {
+#if ODS_S4_WITH_GSTREAMER
+        // O P6 publica a sessao/estado; o arquivo vem do bucket montado
+        // (gcsfuse). O cache local evita seek em objeto remoto.
+        const std::string replayDir =
+            capture.replayDir.empty() ? "/recordings" : capture.replayDir;
+        const std::string cacheDir = capture.replayCacheDir;
+        auto resolver = [replayDir, cacheDir](const std::string& recordingId) -> std::string {
+            namespace fs = std::filesystem;
+            if (recordingId.empty()) {
+                return {};
+            }
+            const fs::path source = fs::path(replayDir) / (recordingId + ".mp4");
+            std::error_code ec;
+            if (!fs::is_regular_file(source, ec)) {
+                std::cerr << "[S4/P6] recording file not found: " << source << '\n';
+                return {};
+            }
+            if (cacheDir.empty()) {
+                return source.string();
+            }
+            fs::create_directories(cacheDir, ec);
+            const fs::path cached = fs::path(cacheDir) / (recordingId + ".mp4");
+            const auto sourceSize = fs::file_size(source, ec);
+            const auto cachedSize = fs::is_regular_file(cached, ec)
+                ? fs::file_size(cached, ec)
+                : std::uintmax_t{0};
+            if (cachedSize != sourceSize) {
+                ec.clear();
+                fs::copy_file(source, cached, fs::copy_options::overwrite_existing, ec);
+            }
+            return fs::is_regular_file(cached, ec) ? cached.string() : source.string();
+        };
+        auto source = std::make_unique<ods::s4::infrastructure::P6ReplayFrameSource>(
+            cameraId, resolver
+        );
+        p6ReplaySource = source.get();
+        frameSource = std::move(source);
+        sessionId.clear();
+#else
+        std::cerr << "--p6-replay requires GStreamer; rebuild with -DODS_S4_WITH_GSTREAMER=ON\n";
         return 1;
 #endif
     } else if (capture.input == CaptureInput::Synthetic) {
@@ -750,8 +822,16 @@ int main(int argc, char* argv[]) {
             // latencia de entrega com folga.
             s2Options.maxEventAgeSeconds = std::max(60.0, bufferConfig.windowSeconds);
             messageRouter = std::make_shared<ods::s4::infrastructure::MessageRouter>(kafkaTransport);
-            messageRouter->register_handler("ods.session.started",
-                ods::s4::infrastructure::SessionStartedHandler(mediaBuffer));
+            if (p6ReplaySource != nullptr) {
+                // Modo replay P6: o mesmo handler traduz sessao e estado.
+                ods::s4::infrastructure::P6ReplayHandler p6Handler(
+                    mediaBuffer, p6ReplaySource, cameraId);
+                messageRouter->register_handler("ods.session.started", p6Handler);
+                messageRouter->register_handler("ods.p6.replay.state", p6Handler);
+            } else {
+                messageRouter->register_handler("ods.session.started",
+                    ods::s4::infrastructure::SessionStartedHandler(mediaBuffer));
+            }
             messageRouter->register_handler("ods.s2.event",
                 ods::s4::infrastructure::S2EventHandler(extractClip, repository, kafkaTransport, cameraId,
                                                         mediaDir, extractionWorker, s2Options));
@@ -828,6 +908,11 @@ int main(int argc, char* argv[]) {
         case CaptureInput::P4Shm:
             std::cout << "Encoding raw P4 frames from shm '" << capture.p4ShmSocket << "' ("
                       << capture.encoder.gstElement() << ")\n";
+            break;
+        case CaptureInput::P6Replay:
+            std::cout << "Replaying P6 scenarios from '"
+                      << (capture.replayDir.empty() ? "/recordings" : capture.replayDir)
+                      << "' under ods.session.started / ods.p6.replay.state\n";
             break;
         case CaptureInput::Synthetic:
             std::cout << "Recording synthetic feed\n";

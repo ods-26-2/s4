@@ -40,6 +40,11 @@ services:
       # das duas no .env: ODS_S4_P4_SHM=/ipc/ods_p4_cam0 ou ODS_S4_SOURCE=...
       ODS_S4_SOURCE: ${ODS_S4_SOURCE:-}
       ODS_S4_P4_SHM: ${ODS_S4_P4_SHM:-}
+      # Modo replay controlado pelo P6 (outra VM/nuvem): o MP4 do cenario vem
+      # do bucket GCS montado em /recordings; a sessao/estado chega pelo Kafka.
+      ODS_S4_P6_REPLAY: ${ODS_S4_P6_REPLAY:-}
+      ODS_S4_REPLAY_DIR: ${ODS_S4_REPLAY_DIR:-/recordings}
+      ODS_S4_REPLAY_CACHE_DIR: ${ODS_S4_REPLAY_CACHE_DIR:-/data/recordings}
       ODS_S4_WIDTH: ${ODS_S4_WIDTH:-1280}
       ODS_S4_HEIGHT: ${ODS_S4_HEIGHT:-720}
       ODS_S4_FPS: ${ODS_S4_FPS:-30}
@@ -49,6 +54,9 @@ services:
       # Bind mount no NVMe real: o statvfs precisa medir o volume onde os
       # clipes ficam (a cota de 85% do S4.3 nao funciona sobre volume Docker).
       - ${ODS_S4_DATA_DIR:-./data}:/data
+      # Bucket GCS montado com gcsfuse no host (ex.: /mnt/recordings). O S4
+      # resolve <recording_id>.mp4 e copia para /data/recordings no primeiro uso.
+      - ${ODS_S4_REPLAY_HOST_DIR:-/mnt/recordings}:/recordings:ro
       # Diretorio do socket do P4 (shmsink). Com network_mode: host a rede e
       # direta, mas o socket ainda e um caminho de filesystem. O caminho
       # interno e /ipc/<socket>, usado em ODS_S4_P4_SHM.
