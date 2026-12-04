@@ -7,6 +7,7 @@
 // nunca pode mais virar um falso verde.
 #include "tests/ods_check.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
@@ -216,7 +217,9 @@ public:
         application::RingBufferConfig bufferConfig;
         bufferConfig.cameraId = unique_base("cam_replay_");
         bufferConfig.windowSeconds = 30.0;
-        bufferConfig.bitrateBps = 134400;
+        // Dimensionado para o video mais pesado de video_test/ (VER3, ~3,5 Mbps):
+        // com 134 kbps o buffer guardava ~1 s dele, sem quadro-chave para a janela.
+        bufferConfig.bitrateBps = 4000000;
         bufferConfig.safetyFactor = 1.2;
         bufferConfig.width = 320;
         bufferConfig.height = 240;
@@ -458,16 +461,24 @@ void test_deve_responder_500_quando_janela_estiver_fora_do_buffer() {
 
 #ifdef ODS_S4_WITH_GSTREAMER
 
-// O primeiro .mp4 encontrado em video_test/ — o cenario de video real.
+// O primeiro .mp4 de video_test/ em ordem alfabetica — o cenario de video real.
+//
+// A ordem do directory_iterator depende do sistema de arquivos: com mais de um
+// video na pasta (o VER3 da demo da cam-epi), cada maquina escolhia um. O buffer
+// deste teste e dimensionado para o video de bitrate baixo (134 kbps); o VER3
+// (~3,5 Mbps) nao cabe nele e o POST falhava so em algumas maquinas.
 std::optional<std::filesystem::path> find_sample_mp4() {
     const std::filesystem::path dir("video_test");
     if (!std::filesystem::exists(dir)) return std::nullopt;
+    std::vector<std::filesystem::path> videos;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
         if (entry.is_regular_file() && entry.path().extension() == ".mp4") {
-            return entry.path();
+            videos.push_back(entry.path());
         }
     }
-    return std::nullopt;
+    if (videos.empty()) return std::nullopt;
+    std::sort(videos.begin(), videos.end());
+    return videos.front();
 }
 
 // Codigo de saida do cenario de video real: 0 rodou, 77 nao ha material.
