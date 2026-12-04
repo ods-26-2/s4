@@ -828,10 +828,16 @@ int main(int argc, char* argv[]) {
                     mediaBuffer, p6ReplaySource, cameraId);
                 messageRouter->register_handler("ods.session.started", p6Handler);
                 messageRouter->register_handler("ods.p6.replay.state", p6Handler);
-            } else {
+            } else if (capture.input == CaptureInput::P4Shm ||
+                       capture.input == CaptureInput::P4Fake) {
+                // Ao vivo (P4): a sessao dos quadros vem do marcador.
                 messageRouter->register_handler("ods.session.started",
                     ods::s4::infrastructure::SessionStartedHandler(mediaBuffer));
             }
+            // --source e fonte sintetica: o proprio S4 da a sessao dos quadros.
+            // Um ods.session.started de outro componente (ex.: o P6 tocando um
+            // cenario de cam0) zeraria o buffer, e todos os quadros seguintes
+            // seriam rejeitados como "sessao encerrada" ate o S4 reiniciar.
             messageRouter->register_handler("ods.s2.event",
                 ods::s4::infrastructure::S2EventHandler(extractClip, repository, kafkaTransport, cameraId,
                                                         mediaDir, extractionWorker, s2Options));
