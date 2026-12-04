@@ -1,6 +1,8 @@
 #include "s4/infrastructure/gstreamer/appsink_frame_source.hpp"
 
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -19,6 +21,12 @@ constexpr const char* kH264Caps = "video/x-h264,stream-format=byte-stream,alignm
 // buraco invisivel — preferimos backpressure, que aparece nas metricas.
 constexpr const char* kAppsinkTail =
     "appsink name=ods_sink emit-signals=true sync=false max-buffers=8 drop=false";
+
+// sync=true no replay em tempo real: o appsink espera o relogio de exibicao,
+// fazendo o arquivo durar o mesmo que o video original. Sem isso o arquivo
+// inteiro e consumido em milissegundos e o relogio de captura congela.
+constexpr const char* kAppsinkTailRealtime =
+    "appsink name=ods_sink emit-signals=true sync=true max-buffers=8 drop=false";
 
 } // namespace
 
@@ -67,9 +75,12 @@ std::string GStreamerAppsinkFrameSource::p4RawShmPipeline(
            raw_to_h264_chain(format, encoder) + " ! " + kAppsinkTail;
 }
 
-std::string GStreamerAppsinkFrameSource::fileReplayH264Pipeline(const std::string& path) {
+std::string GStreamerAppsinkFrameSource::fileReplayH264Pipeline(
+    const std::string& path,
+    bool realtime
+) {
     return "filesrc location=" + quoted(path) + " ! qtdemux ! h264parse config-interval=-1 ! " +
-           kH264Caps + " ! " + kAppsinkTail;
+           kH264Caps + " ! " + (realtime ? kAppsinkTailRealtime : kAppsinkTail);
 }
 
 std::string GStreamerAppsinkFrameSource::testPatternH264Pipeline(
@@ -108,6 +119,12 @@ struct GStreamerAppsinkFrameSource::Impl {
     GThread* loopThread{nullptr};
     domain::FrameCallback onFrame;
     std::string sessionId;
+    std::atomic<bool> loopReplay{false};
+    std::atomic<bool> relativeTimestamps{false};
+    std::atomic<GstClockTime> loopOffset{0};
+    std::atomic<GstClockTime> lastDts{0};
+    std::atomic<GstClockTime> previousDts{0};
+    std::mutex loopMutex;
 };
 
 // Sem o meta, capture_ts = base_time do pipeline + timestamp do buffer
@@ -131,7 +148,10 @@ struct GStreamerAppsinkFrameSource::Impl {
 //
 // O meta "timestamp/x-unix" e a base de tempo oficial de B2 (captured_at): e a
 // troca que este comentario anunciava quando TRA-1/TRA-2 fechassem a base.
-std::optional<CaptureInstant> capture_instant_of(GstClockTime pipelineBaseTime, GstBuffer* buffer) {
+std::optional<CaptureInstant> capture_instant_of(
+    GstClockTime pipelineBaseTime,
+    GstBuffer* buffer
+) {
     static GstCaps* const unixReference = gst_caps_new_empty_simple(kUnixTimestampReference);
     const GstReferenceTimestampMeta* reference =
         gst_buffer_get_reference_timestamp_meta(buffer, unixReference);
@@ -155,6 +175,51 @@ std::optional<CaptureInstant> capture_instant_of(GstClockTime pipelineBaseTime, 
 
 namespace {
 
+// No loop, o seek volta o arquivo ao inicio sem deixar o capture_ts retroceder.
+// No replay (timestamps relativos) o offset acumula a duracao de cada ciclo; nas
+// demais fontes e o base_time que avanca. Sem isso o ring buffer descarta todos
+// os quadros do segundo ciclo como "relogio voltando".
+void on_pipeline_eos(GstBus*, GstMessage*, gpointer userData) {
+    auto* impl = static_cast<GStreamerAppsinkFrameSource::Impl*>(userData);
+    std::lock_guard<std::mutex> lock(impl->loopMutex);
+    if (!impl->loopReplay.load() || impl->pipeline == nullptr) {
+        return;
+    }
+    const GstClockTime lastDts = impl->lastDts.load();
+    const GstClockTime previousDts = impl->previousDts.load();
+    const GstClockTime frameDuration = lastDts > previousDts ? lastDts - previousDts : 0;
+    gint64 queriedDuration = 0;
+    if (!gst_element_query_duration(impl->pipeline, GST_FORMAT_TIME, &queriedDuration) ||
+        queriedDuration <= 0) {
+        queriedDuration = static_cast<gint64>(lastDts);
+    }
+    GstClockTime segmentDuration = static_cast<GstClockTime>(queriedDuration);
+    if (lastDts > segmentDuration) {
+        segmentDuration = lastDts;
+    }
+    if (segmentDuration == 0) {
+        std::fprintf(stderr, "[S4.1] replay loop: segment duration unknown\n");
+        return;
+    }
+    if (impl->relativeTimestamps.load()) {
+        impl->loopOffset.fetch_add(segmentDuration + frameDuration);
+    } else {
+        const GstClockTime base = gst_element_get_base_time(impl->pipeline);
+        gst_element_set_base_time(
+            impl->pipeline,
+            base + segmentDuration + frameDuration
+        );
+    }
+    if (!gst_element_seek_simple(
+            impl->pipeline,
+            GST_FORMAT_TIME,
+            static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT),
+            0
+        )) {
+        std::fprintf(stderr, "[S4.1] replay loop: seek to the start failed\n");
+    }
+}
+
 GstFlowReturn on_new_sample(GstAppSink* sink, gpointer userData) {
     auto* impl = static_cast<GStreamerAppsinkFrameSource::Impl*>(userData);
     GstSample* sample = gst_app_sink_pull_sample(sink);
@@ -162,13 +227,25 @@ GstFlowReturn on_new_sample(GstAppSink* sink, gpointer userData) {
         return GST_FLOW_ERROR;
     }
     GstBuffer* buffer = gst_sample_get_buffer(sample);
-    const std::optional<CaptureInstant> instant =
-        capture_instant_of(gst_element_get_base_time(impl->pipeline), buffer);
+    const GstClockTime bufferTime =
+        GST_BUFFER_DTS_IS_VALID(buffer) ? GST_BUFFER_DTS(buffer) : GST_BUFFER_PTS(buffer);
+    if (GST_CLOCK_TIME_IS_VALID(bufferTime) && bufferTime > impl->lastDts.load()) {
+        impl->previousDts.store(impl->lastDts.load());
+        impl->lastDts.store(bufferTime);
+    }
+    const bool relative = impl->relativeTimestamps.load();
+    std::optional<CaptureInstant> instant = capture_instant_of(
+        relative ? 0 : gst_element_get_base_time(impl->pipeline),
+        buffer
+    );
     if (!instant.has_value()) {
         // Sem DTS nem PTS nao ha como posicionar o quadro na linha do tempo.
         std::fprintf(stderr, "[S4.1] frame without timestamp dropped\n");
         gst_sample_unref(sample);
         return GST_FLOW_OK;
+    }
+    if (relative && instant->timeBase == domain::CaptureTimeBase::SourceClock) {
+        instant->captureTsNs += static_cast<domain::Nanoseconds>(impl->loopOffset.load());
     }
     GstMapInfo info;
     if (!gst_buffer_map(buffer, &info, GST_MAP_READ)) {
@@ -197,11 +274,15 @@ GstFlowReturn on_new_sample(GstAppSink* sink, gpointer userData) {
 
 GStreamerAppsinkFrameSource::GStreamerAppsinkFrameSource(
     std::string pipelineDescription,
-    std::string sessionId
+    std::string sessionId,
+    bool loop,
+    bool relativeTimestamps
 ) : m_impl(new Impl()),
     m_pipelineDescription(std::move(pipelineDescription)),
     m_sessionId(std::move(sessionId)) {
     m_impl->sessionId = m_sessionId;
+    m_impl->loopReplay.store(loop);
+    m_impl->relativeTimestamps.store(relativeTimestamps);
 }
 
 GStreamerAppsinkFrameSource::~GStreamerAppsinkFrameSource() {
@@ -243,6 +324,15 @@ void GStreamerAppsinkFrameSource::start(domain::FrameCallback onFrame) {
     }
     g_signal_connect(m_impl->sink, "new-sample", G_CALLBACK(on_new_sample), m_impl);
 
+    if (m_impl->loopReplay.load()) {
+        GstBus* bus = gst_element_get_bus(m_impl->pipeline);
+        if (bus != nullptr) {
+            gst_bus_add_signal_watch(bus);
+            g_signal_connect(bus, "message::eos", G_CALLBACK(on_pipeline_eos), m_impl);
+            gst_object_unref(bus);
+        }
+    }
+
     m_impl->loop = g_main_loop_new(nullptr, FALSE);
     m_impl->loopThread = g_thread_new(
         "ods-gst-loop",
@@ -261,6 +351,15 @@ void GStreamerAppsinkFrameSource::start(domain::FrameCallback onFrame) {
 
 void GStreamerAppsinkFrameSource::stop() {
     if (m_impl->pipeline != nullptr) {
+        m_impl->loopReplay.store(false);
+        std::lock_guard<std::mutex> lock(m_impl->loopMutex);
+        if (m_impl->loop != nullptr) {
+            GstBus* bus = gst_element_get_bus(m_impl->pipeline);
+            if (bus != nullptr) {
+                gst_bus_remove_signal_watch(bus);
+                gst_object_unref(bus);
+            }
+        }
         gst_element_set_state(m_impl->pipeline, GST_STATE_NULL);
         if (m_impl->sink != nullptr) {
             // gst_bin_get_by_name devolveu uma referencia propria.
@@ -291,7 +390,9 @@ struct GStreamerAppsinkFrameSource::Impl {};
 
 GStreamerAppsinkFrameSource::GStreamerAppsinkFrameSource(
     std::string pipelineDescription,
-    std::string sessionId
+    std::string sessionId,
+    bool,
+    bool
 ) : m_impl(nullptr),
     m_pipelineDescription(std::move(pipelineDescription)),
     m_sessionId(std::move(sessionId)) {}

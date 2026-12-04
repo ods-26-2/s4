@@ -209,6 +209,7 @@ s4_add_test(test_s4_http_post_event tests/integration/test_http_post_event.cpp)
 s4_add_test(test_s4_ring_buffer tests/unit/test_ring_buffer.cpp)
 s4_add_test(test_s4_ring_buffer_runtime tests/integration/test_ring_buffer_runtime.cpp)
 s4_add_test(test_s4_iso_bmff_timestamps tests/unit/test_iso_bmff_timestamps.cpp)
+s4_add_test(test_s4_replay_pipeline tests/unit/test_replay_pipeline.cpp)
 
 # Replay de MP4 real: sem video em video_test/ o teste sai com 77 e o CTest o
 # reporta como "Skipped", nunca como aprovado. Com ODS_S4_REQUIRE_SAMPLE_VIDEO

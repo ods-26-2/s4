@@ -1,6 +1,9 @@
-# Somente para a apresentacao: prazo de expurgo de 3 min em vez de 7 dias.
+# Somente para a apresentacao: replay da cam-epi em tempo real e em loop, com
+# retencao de 1 h em vez de 7 dias e o ring buffer dimensionado para o bitrate
+# real do arquivo (3,5 Mbps; o default de 134 kbps guardaria menos de 2 s).
 # O Docker Compose le este arquivo sozinho, junto com o docker-compose.yml.
-# Para voltar ao normal (7 dias): apague este arquivo e rode docker compose up -d.
+# Para voltar ao normal (sintetica, 7 dias): apague este arquivo e rode
+# docker compose up -d.
 services:
   s4-media-evidence:
     command:
@@ -12,10 +15,16 @@ services:
       - --media-dir
       - /data/media
       - --source
-      - /app/video_test/10 Minutes of Amazon Rainforest (Free Download).mp4
+      - /app/video_test/VER3_epi_64s.mp4
+      - --source-realtime
+      - --source-loop
+      - --bitrate
+      - "4000000"
       - --retention-days
-      - "0.0021"
+      - "0.0417"
       - --sweep-interval
       - "5"
       - --disk-check-interval
       - "5"
+    volumes:
+      - ./video_test:/app/video_test:ro

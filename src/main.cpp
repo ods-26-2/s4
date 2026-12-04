@@ -67,6 +67,10 @@ void print_usage(const char* program) {
                  "  --source FILE     replay de um MP4 H.264 existente, em vez da\n"
                  "                    fonte sintetica. E o caminho que produz um clipe\n"
                  "                    MP4 de verdade a partir de video de verdade.\n"
+                 "  --source-realtime  toca o replay em tempo real, para o relogio de\n"
+                 "                    captura acompanhar o de parede\n"
+                 "  --source-loop     repete o replay ao chegar ao fim; o relogio de\n"
+                 "                    captura continua monotonico entre os ciclos\n"
                  "  --scenario        extrai um clipe de demonstracao na subida e\n"
                  "                    imprime o descriptor. Sem este flag o daemon so\n"
                  "                    serve a API.\n"
@@ -123,6 +127,8 @@ struct CaptureOptions {
     CaptureInput input{CaptureInput::Synthetic};
     std::string sourcePath;
     std::string p4ShmSocket;
+    bool replayRealtime{false};
+    bool replayLoop{false};
     std::uint32_t width{1280};
     std::uint32_t height{720};
     double fps{30.0};
@@ -444,6 +450,10 @@ int main(int argc, char* argv[]) {
             } else if (read_value("--source")) {
                 capture.input = CaptureInput::FileReplay;
                 capture.sourcePath = argv[i];
+            } else if (argument == "--source-realtime") {
+                capture.replayRealtime = true;
+            } else if (argument == "--source-loop") {
+                capture.replayLoop = true;
             } else if (argument == "--p4-fake") {
                 capture.input = CaptureInput::P4Fake;
             } else if (read_value("--p4-shm")) {
@@ -629,9 +639,12 @@ int main(int argc, char* argv[]) {
             std::filesystem::path(capture.sourcePath).filename().string();
         frameSource = std::make_unique<ods::s4::infrastructure::GStreamerAppsinkFrameSource>(
             ods::s4::infrastructure::GStreamerAppsinkFrameSource::fileReplayH264Pipeline(
-                capture.sourcePath
+                capture.sourcePath,
+                capture.replayRealtime
             ),
-            sessionId
+            sessionId,
+            capture.replayLoop,
+            true
         );
 #else
         std::cerr << "--source requires GStreamer; rebuild with -DODS_S4_WITH_GSTREAMER=ON\n";
@@ -804,7 +817,9 @@ int main(int argc, char* argv[]) {
               << activeBufferConfig.maxPostSeconds << " s\n";
     switch (capture.input) {
         case CaptureInput::FileReplay:
-            std::cout << "Replaying '" << capture.sourcePath << "' into the ring buffer\n";
+            std::cout << "Replaying '" << capture.sourcePath << "' into the ring buffer"
+                      << (capture.replayRealtime ? " in real time" : "")
+                      << (capture.replayLoop ? ", looped" : "") << "\n";
             break;
         case CaptureInput::P4Fake:
             std::cout << "Encoding fake P4 frames (" << capture.width << "x" << capture.height

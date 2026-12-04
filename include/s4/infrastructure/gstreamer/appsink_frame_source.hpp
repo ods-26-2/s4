@@ -40,7 +40,15 @@ struct CsiCameraOptions {
 // compilavel e testavel em maquinas sem a biblioteca.
 class GStreamerAppsinkFrameSource : public domain::IFrameSource {
 public:
-    GStreamerAppsinkFrameSource(std::string pipelineDescription, std::string sessionId);
+    // loop repete o arquivo ao chegar ao EOS. relativeTimestamps e o modo do
+    // replay: o capture_ts e o tempo do buffer (+ offset dos ciclos), sem o
+    // base_time do pipeline, que pode saltar no arranque e desalinhar a ancora.
+    GStreamerAppsinkFrameSource(
+        std::string pipelineDescription,
+        std::string sessionId,
+        bool loop = false,
+        bool relativeTimestamps = false
+    );
     ~GStreamerAppsinkFrameSource() override;
 
     // --- pipelines prontos --------------------------------------------------
@@ -60,7 +68,12 @@ public:
         const SoftwareH264EncoderSettings& encoder = {}
     );
     // Replay de um .mp4 gravado (papel que P6 assumira com contrato proprio).
-    [[nodiscard]] static std::string fileReplayH264Pipeline(const std::string& path);
+    // realtime=true toca o arquivo em tempo real; sem isso ele e ingerido o mais
+    // rapido possivel e o relogio de captura congela no fim.
+    [[nodiscard]] static std::string fileReplayH264Pipeline(
+        const std::string& path,
+        bool realtime = false
+    );
     // Padrao de teste + x264 (CPU): roda em qualquer PC com GStreamer.
     [[nodiscard]] static std::string testPatternH264Pipeline(
         int width = 1280, int height = 720, int fps = 30, int bitrateKbps = 2000, int gop = 30
