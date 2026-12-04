@@ -19,6 +19,12 @@ void P6ReplayHandler::operator()(
     const auto& payload = envelope.payload;
 
     if (envelope.schema == "ods.session.started") {
+        // So as sessoes do P6 dizem respeito a esta fonte: o marcador de outro
+        // componente (ex.: P4) zeraria o buffer e os quadros do replay em
+        // andamento seriam rejeitados como "sessao encerrada".
+        if (envelope.producer != "P6") {
+            return;
+        }
         // Primeiro o buffer (zera no SEEK/LOOP/RESTART), depois a fonte.
         m_sessionHandler(topic, envelope);
         const std::string recordingId = payload.value("recording_id", "");
