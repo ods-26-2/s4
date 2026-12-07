@@ -66,6 +66,19 @@ application::ExtractedSegment P6HttpCaptureSource::extractCaptureWindow(
     const domain::CaptureWindow& window,
     double waitTimeoutSeconds
 ) {
+    // Como no ring buffer: fim alem de max_post a frente do momento mais
+    // recente nao vai ser alcancado a tempo; recusa ja (OUT_OF_BUFFER/422).
+    const auto current = m_timeline->coverage(nowNs());
+    const auto maxPostNs = static_cast<Nanoseconds>(m_maxPostSeconds * domain::kNanosecondsPerSecond);
+    if (current.any && window.endNs() - current.newestNs > maxPostNs) {
+        throw domain::PostWindowTooLongError(
+            "window ends " +
+            std::to_string(static_cast<double>(window.endNs() - current.newestNs) /
+                           domain::kNanosecondsPerSecond) +
+            " s after the newest moment of the P6 replay; the maximum post_s is " +
+            std::to_string(m_maxPostSeconds) + " s");
+    }
+
     // O pos-evento ainda nao "tocou": espera o replay chegar ao fim da janela
     // (ou parar), como o ring buffer espera os quadros.
     const auto deadline = std::chrono::steady_clock::now() +

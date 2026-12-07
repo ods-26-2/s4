@@ -54,12 +54,18 @@ public:
 
     [[nodiscard]] const std::shared_ptr<P6ReplayTimeline>& timeline() const { return m_timeline; }
 
+    // Mesmo limite do ring buffer (--max-post): janela que termina mais que
+    // isto alem do momento mais recente do replay e recusada na hora
+    // (OUT_OF_BUFFER), em vez de prender o pedido esperando.
+    void setMaxPostSeconds(double seconds) { m_maxPostSeconds = seconds; }
+
 private:
     [[nodiscard]] domain::Nanoseconds nowNs() const;
 
     std::shared_ptr<P6ReplayTimeline> m_timeline;
     std::shared_ptr<IP6RecordingClient> m_client;
     std::shared_ptr<domain::IClock> m_clock;
+    double m_maxPostSeconds{10.0};
 };
 
 // Muxer do modo P6: o recorte ja chega em MP4, entao so repassa os bytes.

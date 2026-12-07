@@ -764,6 +764,7 @@ int main(int argc, char* argv[]) {
             p6Timeline = std::make_shared<ods::s4::infrastructure::P6ReplayTimeline>();
             auto p6Source = std::make_shared<ods::s4::infrastructure::P6HttpCaptureSource>(
                 p6Timeline, p6Client);
+            p6Source->setMaxPostSeconds(depth.maxPostSeconds);
             captureReader = p6Source;
             legacyReader = p6Source;
         } catch (const ods::s4::domain::ODSBaseException& error) {

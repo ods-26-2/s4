@@ -299,6 +299,17 @@ void test_source_and_use_case_turn_a_window_into_a_clip() {
         outOfBuffer = true;
     }
     ODS_CHECK(outOfBuffer);
+    // Fim mais de max_post (10 s) alem do momento mais recente: recusa na
+    // hora, como o ring buffer, sem pedir nada ao P6.
+    const int requestsBefore = api.requests();
+    bool tooLong = false;
+    try {
+        (void)source->extractCaptureWindow(domain::CaptureWindow(kT0 + 9 * kSecond, kT0 + 25 * kSecond), 30.0);
+    } catch (const domain::PostWindowTooLongError&) {
+        tooLong = true;
+    }
+    ODS_CHECK(tooLong);
+    ODS_CHECK(api.requests() == requestsBefore);
     // O caminho legado (start_ms/end_ms de parede) nao existe neste modo.
     bool legacyRefused = false;
     try { (void)source->readWindow(wall(1.0), wall(2.0)); } catch (const domain::MediaBufferEmptyError&) { legacyRefused = true; }
@@ -404,6 +415,14 @@ void test_http_post_event_with_p6_input() {
             ODS_CHECK(response->body.find("OUT_OF_BUFFER") != std::string::npos);
             ODS_CHECK(response->body.find("HTTP 404") != std::string::npos);
         }
+        // Janela impossivel (30 s no futuro): 422 OUT_OF_BUFFER na hora, como
+        // no buffer continuo (o ~/testar-api-s4.sh confere isto).
+        const auto started = std::chrono::steady_clock::now();
+        const auto impossible = client.Post("/api/v1/events",
+            R"({"pre_window_seconds":1,"post_window_seconds":30})", "application/json");
+        ODS_CHECK(impossible && impossible->status == 422);
+        ODS_CHECK(impossible->body.find("OUT_OF_BUFFER") != std::string::npos);
+        ODS_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
         const auto stats = client.Get("/api/v1/buffer/stats");
         ODS_CHECK(stats && stats->status == 200);
         ODS_CHECK(stats->body.find("\"has_frames\": true") != std::string::npos);
