@@ -40,7 +40,10 @@ PlannedWindow settle(
 domain::BufferStats require_frames(const application::ICaptureBufferReader& buffer) {
     const domain::BufferStats stats = buffer.bufferStats();
     if (!stats.hasFrames) {
-        throw domain::WindowNotInBufferError("the ring buffer has no frames yet");
+        // Mensagem vale para as duas fontes: ring buffer vazio, ou modo
+        // --p6-http-url sem replay do P6 tocando.
+        throw domain::WindowNotInBufferError(
+            "no video in the buffer yet (no frames captured, or no P6 replay playing)");
     }
     return stats;
 }

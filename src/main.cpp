@@ -8,6 +8,8 @@
 #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/clip_query_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/p6_replay_handler.hpp"
+#include "s4/infrastructure/b3_bus/handlers/p6_timeline_handler.hpp"
+#include "s4/infrastructure/p6/p6_http_capture_source.hpp"
 #include "s4/infrastructure/gstreamer/p6_replay_frame_source.hpp"
 #include "s4/application/use_cases/extract_clip.hpp"
 #include "s4/application/use_cases/purge_media.hpp"
@@ -86,8 +88,13 @@ void print_usage(const char* program) {
                  "                    montado do bucket GCS)\n"
                  "  --replay-cache-dir DIR  copia local dos MP4 (para seek rapido;\n"
                  "                    padrao: vazio = toca direto do replay-dir)\n"
+                 "  --p6-http-url URL P6 como entrada: segue o replay do P6 pelo Kafka\n"
+                 "                    (ods.session.started + ods.p6.replay.state) e pede\n"
+                 "                    o recorte de cada clipe a API HTTP do P6\n"
+                 "                    (ex.: http://10.128.0.5:8080). Exige o Kafka.\n"
                  "  Fonte de video tambem por ambiente (flags tem precedencia):\n"
-                 "    ODS_S4_SOURCE, ODS_S4_P4_SHM, ODS_S4_WIDTH, ODS_S4_HEIGHT, ODS_S4_FPS\n"
+                 "    ODS_S4_SOURCE, ODS_S4_P4_SHM, ODS_S4_P6_HTTP_URL, ODS_S4_WIDTH,\n"
+                 "    ODS_S4_HEIGHT, ODS_S4_FPS\n"
                  "  --width/--height/--fps  formato combinado com P4 (padrao: 1280x720@30)\n"
                  "  --encoder-preset NAME  ultrafast|superfast|veryfast|faster|fast (padrao: ultrafast)\n"
                  "  --encoder-bitrate BPS  bitrate do x264enc; dimensiona o buffer nos\n"
@@ -129,7 +136,7 @@ void print_usage(const char* program) {
 }
 
 // S4.1 — de onde vem o video.
-enum class CaptureInput { Synthetic, FileReplay, P4Fake, P4Shm, P6Replay };
+enum class CaptureInput { Synthetic, FileReplay, P4Fake, P4Shm, P6Replay, P6Http };
 
 struct CaptureOptions {
     CaptureInput input{CaptureInput::Synthetic};
@@ -137,6 +144,8 @@ struct CaptureOptions {
     std::string p4ShmSocket;
     std::string replayDir;
     std::string replayCacheDir;
+    // --p6-http-url: base da API HTTP do P6 (o video de cada clipe vem dela).
+    std::string p6HttpUrl;
     bool replayRealtime{false};
     bool replayLoop{false};
     std::uint32_t width{1280};
@@ -415,12 +424,16 @@ int main(int argc, char* argv[]) {
     const std::string envP6Replay = read_env("ODS_S4_P6_REPLAY");
     const std::string envReplayDir = read_env("ODS_S4_REPLAY_DIR");
     const std::string envReplayCacheDir = read_env("ODS_S4_REPLAY_CACHE_DIR");
+    const std::string envP6HttpUrl = read_env("ODS_S4_P6_HTTP_URL");
     if (!envSource.empty() && !envP4Shm.empty()) {
         std::cerr << "define only ODS_S4_SOURCE or ODS_S4_P4_SHM, not both\n";
         return 1;
     }
     try {
-        if (!envP6Replay.empty() && envP6Replay != "0" &&
+        if (!envP6HttpUrl.empty()) {
+            capture.input = CaptureInput::P6Http;
+            capture.p6HttpUrl = envP6HttpUrl;
+        } else if (!envP6Replay.empty() && envP6Replay != "0" &&
             envP6Replay != "false" && envP6Replay != "FALSE") {
             capture.input = CaptureInput::P6Replay;
         } else if (!envSource.empty()) {
@@ -483,6 +496,9 @@ int main(int argc, char* argv[]) {
                 capture.p4ShmSocket = argv[i];
             } else if (argument == "--p6-replay") {
                 capture.input = CaptureInput::P6Replay;
+            } else if (read_value("--p6-http-url")) {
+                capture.input = CaptureInput::P6Http;
+                capture.p6HttpUrl = argv[i];
             } else if (read_value("--replay-dir")) {
                 capture.replayDir = argv[i];
             } else if (read_value("--replay-cache-dir")) {
@@ -691,6 +707,9 @@ int main(int argc, char* argv[]) {
         std::cerr << "--p6-replay requires GStreamer; rebuild with -DODS_S4_WITH_GSTREAMER=ON\n";
         return 1;
 #endif
+    } else if (capture.input == CaptureInput::P6Http) {
+        // Sem fonte de quadros nem ring buffer: o video de cada clipe vem
+        // recortado da API HTTP do P6 (ver P6HttpCaptureSource abaixo).
     } else if (capture.input == CaptureInput::Synthetic) {
         ods::s4::infrastructure::SyntheticSourceOptions sourceOptions;
         sourceOptions.fps = 15.0;
@@ -725,15 +744,45 @@ int main(int argc, char* argv[]) {
     }
 
     std::shared_ptr<ods::s4::infrastructure::RingBufferRAMFacade> mediaBuffer;
-    try {
-        mediaBuffer = std::make_shared<ods::s4::infrastructure::RingBufferRAMFacade>(
-            std::move(bufferConfig), std::move(frameSource)
-        );
-    } catch (const ods::s4::domain::ODSBaseException& error) {
-        // Inclui InsufficientBufferDepthError: --window-seconds explicito menor
-        // que pre-rolagem + persistencia + latencia + post_s + GOP.
-        std::cerr << "cannot start the S4.1 ring buffer: " << error.what() << std::endl;
-        return 1;
+    // As portas de leitura do video: o ring buffer, ou o P6 no modo --p6-http-url.
+    // O caso de uso, os handlers e a API so conhecem as portas.
+    std::shared_ptr<ods::s4::application::ICaptureBufferReader> captureReader;
+    std::shared_ptr<ods::s4::domain::IMediaBufferReader> legacyReader;
+    std::shared_ptr<ods::s4::infrastructure::P6ReplayTimeline> p6Timeline;
+    if (capture.input == CaptureInput::P6Http) {
+        if (!kafkaEnabled) {
+            // Sem o barramento o S4 nao sabe o que o P6 esta tocando.
+            std::cerr << "--p6-http-url needs the Kafka bus (ods.session.started and "
+                         "ods.p6.replay.state); remove --kafka-disabled\n";
+            return 1;
+        }
+        try {
+            ods::s4::infrastructure::HttpP6RecordingClient::Options clientOptions;
+            clientOptions.baseUrl = capture.p6HttpUrl;
+            auto p6Client =
+                std::make_shared<ods::s4::infrastructure::HttpP6RecordingClient>(clientOptions);
+            p6Timeline = std::make_shared<ods::s4::infrastructure::P6ReplayTimeline>();
+            auto p6Source = std::make_shared<ods::s4::infrastructure::P6HttpCaptureSource>(
+                p6Timeline, p6Client);
+            captureReader = p6Source;
+            legacyReader = p6Source;
+        } catch (const ods::s4::domain::ODSBaseException& error) {
+            std::cerr << "invalid --p6-http-url: " << error.what() << std::endl;
+            return 1;
+        }
+    } else {
+        try {
+            mediaBuffer = std::make_shared<ods::s4::infrastructure::RingBufferRAMFacade>(
+                std::move(bufferConfig), std::move(frameSource)
+            );
+        } catch (const ods::s4::domain::ODSBaseException& error) {
+            // Inclui InsufficientBufferDepthError: --window-seconds explicito menor
+            // que pre-rolagem + persistencia + latencia + post_s + GOP.
+            std::cerr << "cannot start the S4.1 ring buffer: " << error.what() << std::endl;
+            return 1;
+        }
+        captureReader = mediaBuffer;
+        legacyReader = mediaBuffer;
     }
     auto fileStorage = std::make_shared<ods::s4::infrastructure::FileStorage>();
 
@@ -742,12 +791,17 @@ int main(int argc, char* argv[]) {
     // nulas: o daemon continua servindo a API e executeCaptureWindow falha com
     // MediaMuxError, em vez de inventar um container.
     std::shared_ptr<ods::s4::application::IMediaMuxer> muxer;
+    if (capture.input == CaptureInput::P6Http) {
+        // O recorte do P6 ja e um MP4: so repassa os bytes.
+        muxer = std::make_shared<ods::s4::infrastructure::P6ContainerMuxer>();
+    } else {
 #if ODS_S4_WITH_GSTREAMER
-    muxer = std::make_shared<ods::s4::infrastructure::GStreamerMp4Muxer>();
+        muxer = std::make_shared<ods::s4::infrastructure::GStreamerMp4Muxer>();
 #endif
+    }
 
     auto extractClip = std::make_shared<ods::s4::application::ExtractClipUseCase>(
-        repository, mediaBuffer, fileStorage, mediaBuffer, muxer
+        repository, legacyReader, fileStorage, captureReader, muxer
     );
 
     // S4.3 — expurgo automatico (LGPD + cota do NVMe), em thread propria.
@@ -769,7 +823,9 @@ int main(int argc, char* argv[]) {
     extractClip->setOnClipSaved(
         [daemon = purgeDaemon.get()](const ods::s4::domain::MediaClip&) { daemon->requestSweep(); });
 
-    mediaBuffer->startCapture(sessionId);
+    if (mediaBuffer) {
+        mediaBuffer->startCapture(sessionId);
+    }
     purgeDaemon->start();
 
     // P4 falso em processo: anuncia a sessao (ods.session.started) e entrega
@@ -826,6 +882,12 @@ int main(int argc, char* argv[]) {
                 // Modo replay P6: o mesmo handler traduz sessao e estado.
                 ods::s4::infrastructure::P6ReplayHandler p6Handler(
                     mediaBuffer, p6ReplaySource, cameraId);
+                messageRouter->register_handler("ods.session.started", p6Handler);
+                messageRouter->register_handler("ods.p6.replay.state", p6Handler);
+            } else if (p6Timeline) {
+                // P6 como entrada: o replay do P6 diz o que o "video ao vivo"
+                // mostra; cada clipe e recortado da API HTTP dele.
+                ods::s4::infrastructure::P6TimelineHandler p6Handler(p6Timeline);
                 messageRouter->register_handler("ods.session.started", p6Handler);
                 messageRouter->register_handler("ods.p6.replay.state", p6Handler);
             } else if (capture.input == CaptureInput::P4Shm ||
@@ -896,11 +958,13 @@ int main(int argc, char* argv[]) {
         std::cout << ", media quota " << retentionOptions.mediaQuotaBytes << " B";
     }
     std::cout << '\n';
-    const auto& activeBufferConfig = mediaBuffer->config();
-    std::cout << "Ring buffer: " << activeBufferConfig.windowSeconds << " s ("
-              << depthRequirement->describe() << " required), "
-              << activeBufferConfig.capacity().megabytes() << " MB, max post "
-              << activeBufferConfig.maxPostSeconds << " s\n";
+    if (mediaBuffer) {
+        const auto& activeBufferConfig = mediaBuffer->config();
+        std::cout << "Ring buffer: " << activeBufferConfig.windowSeconds << " s ("
+                  << depthRequirement->describe() << " required), "
+                  << activeBufferConfig.capacity().megabytes() << " MB, max post "
+                  << activeBufferConfig.maxPostSeconds << " s\n";
+    }
     switch (capture.input) {
         case CaptureInput::FileReplay:
             std::cout << "Replaying '" << capture.sourcePath << "' into the ring buffer"
@@ -920,13 +984,19 @@ int main(int argc, char* argv[]) {
                       << (capture.replayDir.empty() ? "/recordings" : capture.replayDir)
                       << "' under ods.session.started / ods.p6.replay.state\n";
             break;
+        case CaptureInput::P6Http:
+            std::cout << "P6 input: following the P6 replay on the bus and cutting each clip from "
+                      << capture.p6HttpUrl << "/recordings/<recording_id>/stream\n";
+            break;
         case CaptureInput::Synthetic:
             std::cout << "Recording synthetic feed\n";
             break;
     }
     std::cout.flush();
 
-    if (runScenario) {
+    if (runScenario && !mediaBuffer) {
+        std::cerr << "--scenario needs the ring buffer; ignored with --p6-http-url\n";
+    } else if (runScenario) {
         // So o replay de arquivo tem fim; a fonte sintetica e a camera seguem
         // ingerindo para sempre, e exigir que pare deixaria o demo sem clipe.
         run_demo_scenario(extractClip, mediaBuffer, mediaDir, port,
@@ -957,7 +1027,9 @@ int main(int argc, char* argv[]) {
         fakeP4->stop();
     }
     purgeDaemon->stop();
-    mediaBuffer->stopCapture();
+    if (mediaBuffer) {
+        mediaBuffer->stopCapture();
+    }
     server.stop();
     return 0;
 }

@@ -151,6 +151,16 @@ public:
         : ApplicationError(message) {}
 };
 
+// A fonte de video externa (o P6, no modo --p6-http-url) nao entregou o trecho:
+// fora do ar, erro HTTP ou resposta que nao e MP4. Para quem pediu o clipe o
+// efeito e o de um buffer sem o trecho (OUT_OF_BUFFER no barramento); a API
+// HTTP responde 503, porque o problema e da fonte e pode passar.
+class MediaSourceUnavailableError : public MediaBufferEmptyError {
+public:
+    explicit MediaSourceUnavailableError(const std::string& message)
+        : MediaBufferEmptyError(message) {}
+};
+
 class HashingError : public ApplicationError {
 public:
     explicit HashingError(const std::string& message = "Failed to compute cryptographic hash")

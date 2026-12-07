@@ -26,6 +26,10 @@ struct ExtractedSegment {
     std::vector<ExtractedFrame> frames;
     bool isTruncatedAtStart{false};
     bool isTruncatedAtEnd{false};
+    // Trecho que a fonte ja entrega como container pronto (o recorte MP4 do
+    // P6). Quando preenchido, frames fica vazio, requestedWindow e a janela
+    // efetivamente coberta e o caso de uso grava estes bytes como estao.
+    std::vector<std::uint8_t> container;
 
     [[nodiscard]] domain::Nanoseconds firstCaptureTsNs() const { return frames.front().captureTsNs; }
     [[nodiscard]] domain::Nanoseconds lastCaptureTsNs() const { return frames.back().captureTsNs; }

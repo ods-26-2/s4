@@ -2,10 +2,72 @@
 
 O P6 (TRA-2) é a fonte de replay; o S4 (MOD-2) é a evidência de mídia. Como os
 dois rodam em VMs GCP diferentes, o vídeo **não** trafega pelo Kafka: o Kafka
-leva só sessão/estado e o MP4 do cenário é compartilhado por um bucket GCS
-montado no S4 com `gcsfuse`.
+leva só sessão/estado do replay.
 
-## Tópicos
+Há dois modos. O recomendado é o **`--p6-http-url`**, em que o S4 pede o
+recorte de cada clipe à API HTTP do P6. O modo **`--p6-replay`** (bucket GCS +
+`gcsfuse`, mais abaixo) continua disponível, mas depende de o P6 subir os
+arquivos para o bucket, e no commit `921cc84` do P6 esse upload não acontece:
+`scripts/p6_listener.py` importa `subir_gravacao_gcs`, que não existe em
+`p6_gcs.py` (a função lá é `garantir_no_gcs`), e o `ImportError` desliga o upload
+em silêncio.
+
+## Modo `--p6-http-url` (recomendado)
+
+O S4 trata o replay do P6 como se fosse vídeo ao vivo: o segundo 0 do arquivo
+corresponde ao instante em que o replay começou, e o P6 publica no Kafka, a
+cada ~1 s e a cada mudança, em que posição do arquivo está. Quando chega um
+pedido de clipe com horário (`ods.s4.capture.command`, `ods.s2.event` ou
+`POST /api/v1/events`), o S4:
+
+1. converte a janela de parede em `recording_id` + `[start_ms, end_ms]`, usando
+   as posições publicadas pelo P6 (`P6ReplayTimeline`);
+2. pede o trecho em `GET <url-do-p6>/recordings/<recording_id>/stream?start_ms=&end_ms=`
+   (`HttpP6RecordingClient`);
+3. grava o MP4 recebido como qualquer clipe: hash, banco, `/api/v1/clips/<id>/media`
+   e `ods.s4.clip` com o `session_id` do P6.
+
+Os handlers, a API e o caso de uso não mudam: `P6HttpCaptureSource` ocupa o
+lugar do ring buffer (porta `ICaptureBufferReader`) no relógio de parede.
+
+```bash
+./s4_media_evidence --p6-http-url http://<ip-do-p6>:8080 --camera cam-epi \
+  --port 18084 --db /data/s4.db --media-dir /data/media
+# ou ODS_S4_P6_HTTP_URL=http://<ip-do-p6>:8080 no compose
+```
+
+O modo exige o Kafka (sem ele o S4 não sabe o que o P6 está tocando) e não usa
+ring buffer nem GStreamer na captura.
+
+### Comportamento
+
+| Situação | Resposta do S4 |
+|---|---|
+| Replay tocando, janela coberta | clipe com o trecho do arquivo |
+| Replay pausado | clipe de 1 s a partir do quadro parado |
+| Janela que atravessa o fim do vídeo (LOOP) | clipe da passagem que mais cobre a janela, cortado no limite dela |
+| Pós-evento ainda não tocado | espera o replay chegar ao fim da janela (até o limite de espera do pedido) |
+| Nenhum replay cobre a janela | `OUT_OF_BUFFER` (HTTP 422) |
+| P6 fora do ar, HTTP de erro ou resposta que não é MP4 | `OUT_OF_BUFFER` com o motivo no barramento; HTTP 503 na API |
+
+O S4 usa a velocidade **medida** entre os estados (o P6 toca ~7% abaixo do
+tempo real) e descarta um estado cuja posição salta dentro da mesma sessão
+(no SEEK, o P6 chega a publicar o `session_id` novo com a posição antiga).
+
+### O que o P6 precisa garantir
+
+- Arquivos com quadro-chave a cada 1 s (`-g <fps> -keyint_min <fps> -sc_threshold 0`):
+  o recorte com `-c copy` começa no quadro-chave anterior. Com o `epi.mp4`
+  original (quadro-chave a cada 8–10 s), um pedido de 20–25 s devolve 9,1 s
+  começando em ~16 s; com o arquivo recodificado, 5,0 s exatos.
+- Cada `recording_id` apontando para o arquivo certo, com erro em vez do
+  `epi.mp4` como substituto quando o arquivo não existe.
+- `ods.p6.replay.state` a cada ~1 s e a cada mudança, com `recording_id`,
+  `state`, `position_ms`, `duration_ms`, `speed_factor` e o `session_id` e o
+  `captured_at` no envelope (já é assim).
+- A porta 8080 publicada no container e liberada no firewall só para a VM do S4.
+
+## Tópicos (os dois modos)
 
 | Direção | Tópico | Papel |
 |---|---|---|
@@ -15,7 +77,9 @@ montado no S4 com `gcsfuse`.
 | B4 → S4 | `ods.s2.event` | dispara a extração do clipe |
 | S4 → B4 | `ods.s4.clip` | descritor do clipe (mesmo `session_id` do P6) |
 
-## Layout do bucket
+## Modo `--p6-replay` (bucket GCS)
+
+### Layout do bucket
 
 O P6 sobe cada cenário como `gs://<bucket>/<recording_id>.mp4`. O S4 resolve
 `<recording_id>` para `<ODS_S4_REPLAY_DIR>/<recording_id>.mp4` e copia para o

@@ -41,6 +41,10 @@ struct BufferStats {
     }
 
     [[nodiscard]] double fillRatio() const noexcept {
+        // Fonte sem arena (o P6 guarda o video): 0, e nao 0/0 no JSON.
+        if (capacityBytes == 0) {
+            return 0.0;
+        }
         return static_cast<double>(bytesUsed) / static_cast<double>(capacityBytes);
     }
 };
