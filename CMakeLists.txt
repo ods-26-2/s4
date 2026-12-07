@@ -236,6 +236,11 @@ set_tests_properties(test_s4_p4_input PROPERTIES SKIP_RETURN_CODE 77)
 
 # OUT_OF_BUFFER tipado no POST /api/v1/events (caminho por relogio de captura).
 s4_add_test(test_s4_out_of_buffer_http tests/integration/test_out_of_buffer_http.cpp)
+
+# P6 como entrada (--p6-http-url): linha do tempo do replay e recorte pela API
+# HTTP do P6, com um servidor HTTP local no lugar do P6.
+s4_add_test(test_s4_p6_timeline tests/unit/test_p6_timeline.cpp)
+s4_add_test(test_s4_p6_http_source tests/integration/test_p6_http_source.cpp)
 # Kafka/B3 pub-sub support
 option(ODS_S4_WITH_KAFKA "Enable Kafka/B3 event bus integration" ON)
 option(ODS_S4_REQUIRE_KAFKA "Fail if Kafka not found when enabled" OFF)

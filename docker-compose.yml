@@ -43,6 +43,8 @@ services:
       # Modo replay controlado pelo P6 (outra VM/nuvem): o MP4 do cenario vem
       # do bucket GCS montado em /recordings; a sessao/estado chega pelo Kafka.
       ODS_S4_P6_REPLAY: ${ODS_S4_P6_REPLAY:-}
+      # P6 como entrada pela API HTTP do P6: o S4 pede o recorte de cada clipe.
+      ODS_S4_P6_HTTP_URL: ${ODS_S4_P6_HTTP_URL:-}
       ODS_S4_REPLAY_DIR: ${ODS_S4_REPLAY_DIR:-/recordings}
       ODS_S4_REPLAY_CACHE_DIR: ${ODS_S4_REPLAY_CACHE_DIR:-/data/recordings}
       ODS_S4_WIDTH: ${ODS_S4_WIDTH:-1280}

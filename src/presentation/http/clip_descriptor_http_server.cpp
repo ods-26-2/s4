@@ -594,6 +594,17 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
                             json_escape(error.what()) + "\"}}",
                         "application/json"
                     );
+                } catch (const domain::MediaSourceUnavailableError& error) {
+                    // Modo --p6-http-url: o P6 nao entregou o recorte. Nao e
+                    // falha do S4 (500) e pode passar: 503, no mesmo formato de
+                    // erro da 6c e com o mesmo codigo do barramento.
+                    response.status = 503;
+                    response.set_content(
+                        std::string("{\"status\":\"ERROR\",\"error\":{\"code\":\"") +
+                            domain::OutOfBufferError::kCode + "\",\"message\":\"" +
+                            json_escape(error.what()) + "\"}}",
+                        "application/json"
+                    );
                 } catch (const std::exception& error) {
                     response.status = 500;
                     response.set_content(

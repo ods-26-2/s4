@@ -105,7 +105,10 @@ domain::MediaClip ExtractClipUseCase::executeCaptureWindow(
     // A espera pelo fim da janela acontece DENTRO da porta: o pos-evento ainda
     // esta sendo capturado quando o pedido chega.
     const ExtractedSegment segment = m_captureBuffer->extractCaptureWindow(window, waitTimeoutSeconds);
-    if (segment.frames.empty()) {
+    // Fonte que ja entrega o container pronto (o recorte MP4 do P6): nao ha
+    // quadros para muxar, e a janela do descritor e a que ela cobriu.
+    const bool readyContainer = !segment.container.empty();
+    if (segment.frames.empty() && !readyContainer) {
         throw domain::MediaBufferEmptyError("no frames available in the requested capture window");
     }
 
@@ -121,9 +124,10 @@ domain::MediaClip ExtractClipUseCase::executeCaptureWindow(
 
     // O descritor e em relogio de parede (ISO-8601 do evento), mas a janela
     // pedida vive no relogio de captura. A conversao fica na porta.
+    const domain::CaptureWindow& covered = readyContainer ? segment.requestedWindow : window;
     const domain::TimeWindow wallWindow(
-        m_captureBuffer->toWallClock(window.startNs()),
-        m_captureBuffer->toWallClock(window.endNs())
+        m_captureBuffer->toWallClock(covered.startNs()),
+        m_captureBuffer->toWallClock(covered.endNs())
     );
 
     return saveClip(clipId, eventId, destinationPath, sha256Hash, wallWindow, mediaKind);
