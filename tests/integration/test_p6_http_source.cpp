@@ -19,6 +19,7 @@
 #include "s4/application/use_cases/extract_clip.hpp"
 #include "s4/infrastructure/b3_bus/handlers/capture_command_handler.hpp"
 #include "s4/infrastructure/b3_bus/handlers/p6_timeline_handler.hpp"
+#include "s4/infrastructure/b3_bus/handlers/s2_event_handler.hpp"
 #include "s4/infrastructure/database/in_memory_media_clip_repository.hpp"
 #include "s4/infrastructure/hashing/sha256_hasher.hpp"
 #include "s4/infrastructure/p6/p6_http_capture_source.hpp"
@@ -431,6 +432,162 @@ void test_http_post_event_with_p6_input() {
     std::filesystem::remove_all(mediaDir);
 }
 
+// Caso relatado pelo A3: o P6 tocou o rec-epi-01 e depois o rec-ver6-01. O
+// evento do VER6 tem que gerar clipe do rec-ver6-01; no horario em que so o
+// EPI tocava, nao sai clipe (nunca o video de outra equipe). Comando sem
+// source_id sai rotulado com a camera do replay ativo.
+void test_events_only_use_their_own_source() {
+    FakeP6Api api;
+    const auto mediaDir = (std::filesystem::temp_directory_path() / "s4-test-p6-source").string();
+    auto timeline = std::make_shared<infrastructure::P6ReplayTimeline>();
+    infrastructure::P6TimelineHandler feed(timeline);
+    feed("ods.session.started", session_started("sessao-epi", 0.0, "START"));
+    for (int s = 1; s <= 9; ++s) {
+        feed("ods.p6.replay.state", replay_state("sessao-epi", s, "PLAYING", 958 * s));
+    }
+    B3Envelope ver6Start = session_started("sessao-ver6", 10.0, "START");
+    ver6Start.sourceId = "VER6";
+    ver6Start.payload["sources"] = {"VER6"};
+    ver6Start.payload["recording_id"] = "rec-ver6-01";
+    feed("ods.session.started", ver6Start);
+    for (int s = 11; s <= 20; ++s) {
+        B3Envelope state = replay_state("sessao-ver6", s, "PLAYING", 958 * (s - 10), "rec-ver6-01");
+        state.sourceId = "VER6";
+        feed("ods.p6.replay.state", state);
+    }
+
+    infrastructure::HttpP6RecordingClient::Options options;
+    options.baseUrl = api.url();
+    options.attempts = 1;
+    auto source = std::make_shared<infrastructure::P6HttpCaptureSource>(
+        timeline, std::make_shared<infrastructure::HttpP6RecordingClient>(options),
+        std::make_shared<FixedClock>(20.0));
+    ODS_CHECK(source->activeSourceId() == "VER6");
+    auto repository = std::make_shared<infrastructure::InMemoryMediaClipRepository>();
+    auto useCase = std::make_shared<application::ExtractClipUseCase>(
+        repository, source, std::make_shared<test::InMemoryFileStorage>(), source,
+        std::make_shared<infrastructure::P6ContainerMuxer>());
+    auto transport = std::make_shared<RecordingTransport>();
+    infrastructure::S2CaptureOptions s2Options;
+    s2Options.preSeconds = 2.0;
+    s2Options.postSeconds = 1.0;
+    s2Options.maxEventAgeSeconds = 1e9;  // os instantes do teste sao fixos
+    infrastructure::S2EventHandler s2(useCase, repository, transport, "cam-epi", mediaDir, nullptr, s2Options);
+
+    auto s2_event = [](const std::string& eventId, const std::string& camera, double startedAt) {
+        B3Envelope env;
+        env.messageType = "event";
+        env.messageId = infrastructure::generate_message_id();
+        env.schema = "ods.s2.event";
+        env.producer = "S2";
+        env.publishedAt = iso(startedAt);
+        env.capturedAt = iso(startedAt);
+        env.sourceId = camera;
+        env.payload = {{"event_id", eventId}, {"status", "CONFIRMED"}, {"phase", "STARTED"},
+                       {"started_at", iso(startedAt)}};
+        return env;
+    };
+    auto clips_published = [&] {
+        std::lock_guard<std::mutex> lock(transport->mutex);
+        std::vector<B3Envelope> clips;
+        for (const auto& item : transport->published) {
+            if (item.first == "ods.s4.clip") clips.push_back(item.second);
+        }
+        return clips;
+    };
+
+    // VER6 no horario do VER6: clipe do rec-ver6-01, rotulado VER6.
+    s2("ods.s2.event", s2_event("11111111-0000-4000-8000-000000000006", "VER6", 15.0));
+    ODS_CHECK(api.lastQuery() == "rec-ver6-01?2874-5748");  // janela 13-16 s
+    auto clips = clips_published();
+    ODS_CHECK(clips.size() == 1 && clips[0].sourceId == "VER6");
+
+    // VER6 no horario em que so o EPI tocava: nenhum clipe, nenhum pedido ao P6.
+    const int before = api.requests();
+    s2("ods.s2.event", s2_event("22222222-0000-4000-8000-000000000006", "VER6", 5.0));
+    ODS_CHECK(api.requests() == before);
+    ODS_CHECK(clips_published().size() == 1);
+
+    // EPI no horario do EPI continua funcionando.
+    s2("ods.s2.event", s2_event("33333333-0000-4000-8000-000000000006", "cam-epi", 5.0));
+    ODS_CHECK(api.lastQuery() == "rec-epi-01?2874-5748");
+
+    // Comando sem source_id: rotulo da camera do replay ativo (VER6), nao --camera.
+    infrastructure::CaptureCommandHandler commands(useCase, repository, transport, "cam-epi", mediaDir);
+    B3Envelope command;
+    command.messageType = "command";
+    command.messageId = infrastructure::generate_message_id();
+    command.schema = "ods.s4.capture.command";
+    command.producer = "B4";
+    command.publishedAt = iso(20.0);
+    command.payload = {{"media_type", "CLIP"}, {"start_at", iso(16.0)}, {"end_at", iso(19.0)}};
+    commands("ods.s4.capture.command", command);
+    clips = clips_published();
+    ODS_CHECK(clips.size() == 3 && clips.back().sourceId == "VER6");
+    ODS_CHECK(api.lastQuery() == "rec-ver6-01?5748-8622");
+    std::filesystem::remove_all(mediaDir);
+}
+
+// Visto na VM em 09/12: o P6 parou o replay do rec-esteira-01 e, minutos
+// depois, 6 pedidos receberam todos o ultimo segundo daquele replay. Com o
+// P6 parado, pedido fora do que foi tocado e recusado na hora, sem pedir nada
+// ao P6.
+void test_stopped_replay_is_not_reused_for_later_requests() {
+    FakeP6Api api;
+    const auto mediaDir = (std::filesystem::temp_directory_path() / "s4-test-p6-stopped").string();
+    auto timeline = std::make_shared<infrastructure::P6ReplayTimeline>();
+    infrastructure::P6TimelineHandler feed(timeline);
+    feed("ods.session.started", session_started("sessao-a", 0.0, "START"));
+    for (int s = 1; s <= 5; ++s) {
+        feed("ods.p6.replay.state", replay_state("sessao-a", s, "PLAYING", 958 * s));
+    }
+    feed("ods.p6.replay.state", replay_state("sessao-a", 5.5, "STOPPED", 5270));
+
+    infrastructure::HttpP6RecordingClient::Options options;
+    options.baseUrl = api.url();
+    options.attempts = 1;
+    auto source = std::make_shared<infrastructure::P6HttpCaptureSource>(
+        timeline, std::make_shared<infrastructure::HttpP6RecordingClient>(options),
+        std::make_shared<FixedClock>(240.0));  // 4 min depois do STOP
+    ODS_CHECK(source->sourceStalled());
+    auto repository = std::make_shared<infrastructure::InMemoryMediaClipRepository>();
+    auto useCase = std::make_shared<application::ExtractClipUseCase>(
+        repository, source, std::make_shared<test::InMemoryFileStorage>(), source,
+        std::make_shared<infrastructure::P6ContainerMuxer>());
+    auto transport = std::make_shared<RecordingTransport>();
+    infrastructure::CaptureCommandHandler commands(useCase, repository, transport, "cam-epi", mediaDir);
+
+    auto snapshot_at = [&](double at) {
+        B3Envelope command;
+        command.messageType = "command";
+        command.messageId = infrastructure::generate_message_id();
+        command.schema = "ods.s4.capture.command";
+        command.producer = "A3";
+        command.publishedAt = iso(at);
+        command.payload = {{"media_type", "SNAPSHOT"}, {"at", iso(at)}};
+        commands("ods.s4.capture.command", command);
+    };
+    const int before = api.requests();
+    snapshot_at(238.0);
+    {
+        std::lock_guard<std::mutex> lock(transport->mutex);
+        ODS_CHECK(transport->published.size() == 1);
+        ODS_CHECK(transport->published[0].second.payload["status"] == "ERROR");
+        ODS_CHECK(transport->published[0].second.payload["error"]["code"] == "OUT_OF_BUFFER");
+    }
+    ODS_CHECK(api.requests() == before);
+
+    // Dentro do que foi tocado, o mesmo replay parado ainda serve.
+    snapshot_at(3.0);
+    {
+        std::lock_guard<std::mutex> lock(transport->mutex);
+        ODS_CHECK(transport->published.size() == 3);
+        ODS_CHECK(transport->published[2].first == "ods.s4.clip");
+    }
+    ODS_CHECK(api.lastQuery() == "rec-epi-01?2395-3395");
+    std::filesystem::remove_all(mediaDir);
+}
+
 } // namespace
 
 int main() {
@@ -440,6 +597,8 @@ int main() {
     test_source_and_use_case_turn_a_window_into_a_clip();
     test_capture_command_end_to_end();
     test_http_post_event_with_p6_input();
+    test_events_only_use_their_own_source();
+    test_stopped_replay_is_not_reused_for_later_requests();
     std::cout << "test_p6_http_source: OK\n";
     return 0;
 }

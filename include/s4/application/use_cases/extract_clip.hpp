@@ -66,7 +66,8 @@ public:
         const std::string& destinationPath,
         double waitTimeoutSeconds = 0.0,
         const std::string& clipId = {},
-        domain::MediaKind mediaKind = domain::MediaKind::VideoClip
+        domain::MediaKind mediaKind = domain::MediaKind::VideoClip,
+        const CaptureSelector& selector = {}
     );
 
     // S4.3: todo clipe nasce com o expires_at desta politica (o mesmo que os

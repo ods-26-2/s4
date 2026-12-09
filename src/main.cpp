@@ -917,12 +917,17 @@ int main(int argc, char* argv[]) {
             server.setOnClipCreated(
                 [kafkaTransport, extractClip, cameraId](const ods::s4::domain::MediaClip& clip) {
                     std::string clipSession;
+                    std::string clipSource = cameraId;
                     if (const auto buffer = extractClip->captureBuffer()) {
                         clipSession = buffer->bufferStats().sessionId;
+                        // Modo P6: a camera do cenario que esta tocando.
+                        if (const std::string active = buffer->activeSourceId(); !active.empty()) {
+                            clipSource = active;
+                        }
                     }
                     kafkaTransport->publish("ods.s4.clip",
                         ods::s4::infrastructure::clip_event_envelope(
-                            clip, {cameraId, clipSession, clip.eventId(), std::nullopt}));
+                            clip, {clipSource, clipSession, clip.eventId(), std::nullopt}));
                     std::cerr << "HTTP clip published: clip_id=" << clip.clipId()
                               << " event_id=" << clip.eventId() << std::endl;
                 });
