@@ -3,8 +3,14 @@
 #include "s4/infrastructure/b3_bus/clip_payload.hpp"
 #include "s4/domain/value_objects/capture_window.hpp"
 #include "s4/domain/errors/domain_error.hpp"
+#include "s4/domain/value_objects/time_window.hpp"
+#include "s4/application/dtos/iso_time_utils.hpp"
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -121,6 +127,70 @@ struct CaptureJob {
     }
 };
 
+// Recorte direto de uma gravacao do P6. O teto evita baixar a gravacao
+// inteira por engano: um clipe de evidencia tem segundos, nao minutos.
+constexpr std::int64_t kMaxRecordingCutMs = 300000;
+
+// Milissegundos dentro da gravacao: numero >= 0 (ate ~31 anos, para a
+// conversao nunca estourar). nullopt se ausente ou invalido.
+std::optional<std::int64_t> recording_ms(const nlohmann::json& payload, const char* key) {
+    if (!payload.contains(key) || !payload[key].is_number()) {
+        return std::nullopt;
+    }
+    const double value = payload[key].get<double>();
+    if (!std::isfinite(value) || value < 0.0 || value > 1e12) {
+        return std::nullopt;
+    }
+    return static_cast<std::int64_t>(std::llround(value));
+}
+
+bool same_camera(const std::string& a, const std::string& b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
+               return std::tolower(x) == std::tolower(y);
+           });
+}
+
+// O trecho da gravacao, na thread do ExtractionWorker: pedir ao P6 pode
+// levar segundos (o ffmpeg corta o arquivo).
+struct RecordingCutJob {
+    std::shared_ptr<application::ExtractClipUseCase> extractClip;
+    std::shared_ptr<IP6RecordingClient> recordings;
+    std::shared_ptr<IEventTransport> transport;
+    std::string recordingId;
+    std::int64_t startMs{0};
+    std::int64_t endMs{0};
+    domain::TimeWindow wallWindow;
+    std::string clipId;
+    std::string eventId;
+    std::string outputPath;
+    std::string mediaDir;
+    std::string commandMessageId;
+    ClipEventContext context;
+
+    void operator()() const {
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            std::filesystem::create_directories(mediaDir);
+            const auto bytes = recordings->fetchCut(recordingId, startMs, endMs);
+            const auto clip = extractClip->executeReadyContainer(
+                eventId, bytes, wallWindow, outputPath, clipId, domain::MediaKind::VideoClip);
+            if (transport) transport->publish("ods.s4.clip", clip_event_envelope(clip, context));
+            std::cerr << "[S4/P6] recording cut " << recordingId << " [" << startMs << ", " << endMs
+                      << "] ms (source " << context.sourceId << ") for command=" << commandMessageId
+                      << " clip_id=" << clipId << " event_id=" << (eventId.empty() ? "-" : eventId)
+                      << ": " << bytes.size() << " bytes in " << std::fixed << std::setprecision(1)
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
+                      << " s" << std::endl;
+        } catch (const domain::MediaBufferEmptyError& e) {
+            // P6UnavailableError: o P6 nao entregou o trecho.
+            publish_error(transport, commandMessageId, domain::OutOfBufferError::kCode, e.what());
+        } catch (const std::exception& e) {
+            publish_error(transport, commandMessageId, "DISK_FULL", e.what());
+        }
+    }
+};
+
 } // namespace
 
 CaptureCommandHandler::CaptureCommandHandler(std::shared_ptr<application::ExtractClipUseCase> extractClip,
@@ -128,13 +198,125 @@ CaptureCommandHandler::CaptureCommandHandler(std::shared_ptr<application::Extrac
                                              std::shared_ptr<IEventTransport> transport,
                                              std::string sourceId,
                                              std::string mediaDir,
-                                             std::shared_ptr<ExtractionWorker> worker)
+                                             std::shared_ptr<ExtractionWorker> worker,
+                                             std::shared_ptr<IP6RecordingClient> recordings)
     : m_extractClip(std::move(extractClip)),
       m_repository(std::move(repository)),
       m_transport(std::move(transport)),
       m_sourceId(std::move(sourceId)),
       m_mediaDir(std::move(mediaDir)),
-      m_worker(std::move(worker)) {}
+      m_worker(std::move(worker)),
+      m_recordings(std::move(recordings)) {}
+
+void CaptureCommandHandler::handleRecordingCut(const B3Envelope& envelope,
+                                               const std::string& mediaType,
+                                               const std::string& eventId,
+                                               const std::string& sessionId,
+                                               const std::string& requestedSourceId) {
+    const auto& p = envelope.payload;
+    const auto refuse = [&](const char* code, const std::string& message) {
+        std::cerr << "[S4] capture.command " << envelope.messageId << " refused (" << code
+                  << "): " << message << std::endl;
+        publish_error(m_transport, envelope.messageId, code, message);
+    };
+    const char* outOfBuffer = domain::OutOfBufferError::kCode;
+
+    if (!m_recordings) {
+        refuse("SOURCE_NOT_FOUND", "recording_id cuts need the S4 in P6 mode (--p6-http-url)");
+        return;
+    }
+    if (!p["recording_id"].is_string() || p["recording_id"].get<std::string>().empty()) {
+        refuse(outOfBuffer, "recording_id must be a non-empty string");
+        return;
+    }
+    const std::string recordingId = p["recording_id"].get<std::string>();
+    if (mediaType != "CLIP") {
+        refuse(outOfBuffer, "recording_id cuts support media_type CLIP only");
+        return;
+    }
+    const auto startMs = recording_ms(p, "recording_start_ms");
+    const auto endMs = recording_ms(p, "recording_end_ms");
+    if (!startMs || !endMs || *endMs <= *startMs) {
+        refuse(outOfBuffer, "recording_start_ms and recording_end_ms (milliseconds into the recording, "
+                            "start < end) are required with recording_id");
+        return;
+    }
+    if (*endMs - *startMs > kMaxRecordingCutMs) {
+        refuse(outOfBuffer, "recording cut longer than " + std::to_string(kMaxRecordingCutMs) + " ms");
+        return;
+    }
+    const auto startAt = instant_field(p, "start_at");
+    const auto endAt = instant_field(p, "end_at");
+    if (!startAt || !endAt || *endAt <= *startAt) {
+        refuse(outOfBuffer, "start_at and end_at (the original instants the cut shows, start_at < end_at) "
+                            "are required with recording_id");
+        return;
+    }
+
+    // A gravacao existe e e da camera pedida? Sem isso o S4 voltaria a ligar
+    // ao evento o video de outra camera.
+    P6RecordingInfo info;
+    try {
+        info = m_recordings->describeRecording(recordingId);
+    } catch (const P6RecordingNotFoundError& e) {
+        refuse("SOURCE_NOT_FOUND", e.what());
+        return;
+    } catch (const std::exception& e) {
+        refuse(outOfBuffer, std::string("P6 did not describe the recording: ") + e.what());
+        return;
+    }
+    if (!requestedSourceId.empty() && !info.sourceId.empty() &&
+        !same_camera(requestedSourceId, info.sourceId)) {
+        refuse("SOURCE_NOT_FOUND", "recording '" + recordingId + "' is from camera '" + info.sourceId +
+                                       "', not '" + requestedSourceId + "'");
+        return;
+    }
+    std::int64_t cutEnd = *endMs;
+    WallClock wallEnd = *endAt;
+    if (info.durationMs > 0) {
+        if (*startMs >= info.durationMs) {
+            refuse(outOfBuffer, "recording_start_ms " + std::to_string(*startMs) +
+                                    " is past the end of recording '" + recordingId + "' (" +
+                                    std::to_string(info.durationMs) + " ms)");
+            return;
+        }
+        if (cutEnd > info.durationMs) {
+            // O P6 recusa (422) um fim alem do arquivo: corta no fim, e o
+            // descritor encurta o mesmo tanto.
+            const std::int64_t trimmed = cutEnd - info.durationMs;
+            cutEnd = info.durationMs;
+            wallEnd -= std::chrono::milliseconds(trimmed);
+            if (wallEnd <= *startAt) {
+                wallEnd = *startAt + std::chrono::milliseconds(cutEnd - *startMs);
+            }
+            std::cerr << "[S4] capture.command " << envelope.messageId << ": recording_end_ms trimmed by "
+                      << trimmed << " ms to the end of " << recordingId << std::endl;
+        }
+    }
+    // Rotulo do clipe: a camera como o P6 a registra (o A3 filtra por "VER6").
+    const std::string label = !info.sourceId.empty() ? info.sourceId
+                            : !requestedSourceId.empty() ? requestedSourceId
+                                                         : m_sourceId;
+    const std::string clipId = gen_clip_id();
+    std::cerr << "[S4] capture.command " << envelope.messageId << ": recording cut " << recordingId << " ["
+              << *startMs << ", " << cutEnd << "] ms of camera " << label << ", original instant "
+              << application::to_iso8601(*startAt) << " -> " << application::to_iso8601(wallEnd)
+              << ", event_id=" << (eventId.empty() ? "-" : eventId) << ", clip_id=" << clipId << std::endl;
+
+    publish_reply(m_transport, envelope.messageId, sessionId, {{"status", "OK"}, {"clip_id", clipId}});
+    RecordingCutJob job{
+        m_extractClip, m_recordings, m_transport, recordingId, *startMs, cutEnd,
+        domain::TimeWindow(*startAt, wallEnd), clipId, eventId,
+        (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(), m_mediaDir,
+        envelope.messageId,
+        ClipEventContext{label, sessionId, envelope.messageId, envelope.capturedAt}};
+    if (!m_worker) {
+        job();
+    } else if (!m_worker->submit(job)) {
+        std::cerr << "[S4] capture queue full; command " << envelope.messageId << " dropped" << std::endl;
+        publish_error(m_transport, envelope.messageId, outOfBuffer, "capture queue is full; try again");
+    }
+}
 
 void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelope& envelope) {
     (void)topic;
@@ -160,6 +342,12 @@ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelop
         std::cerr << "[S4] capture.command " << envelope.messageId << " from " << envelope.producer
                   << " (" << mediaType << "), " << describe_age(envelope.publishedAt)
                   << " after published_at" << std::endl;
+
+        // Trecho de uma gravacao do P6, sem replay: outro caminho.
+        if (p.contains("recording_id") && !p["recording_id"].is_null()) {
+            handleRecordingCut(envelope, mediaType, eventId, sessionId, requestedSourceId);
+            return;
+        }
 
         const std::string clipId = gen_clip_id();
         const nlohmann::json okPayload = {{"status", "OK"}, {"clip_id", clipId}};

@@ -18,10 +18,29 @@ public:
         : domain::MediaSourceUnavailableError(message) {}
 };
 
+// O P6 nao tem a gravacao pedida (HTTP 404 em /recordings/<id>). No
+// barramento vira SOURCE_NOT_FOUND: a fonte nao existe, nao e o P6 fora do ar.
+class P6RecordingNotFoundError : public P6UnavailableError {
+public:
+    explicit P6RecordingNotFoundError(const std::string& message)
+        : P6UnavailableError(message) {}
+};
+
+// Metadados de uma gravacao (GET /recordings/<id> do P6).
+struct P6RecordingInfo {
+    std::string recordingId;
+    std::string sourceId;        // camera gravada; vazio se o P6 nao informou
+    std::int64_t durationMs{0};  // 0 = duracao desconhecida
+};
+
 // Porta para o recorte de uma gravacao do P6.
 class IP6RecordingClient {
 public:
     virtual ~IP6RecordingClient() = default;
+
+    // Camera e duracao da gravacao. Lanca P6RecordingNotFoundError se o P6
+    // nao a conhece e P6UnavailableError se o P6 nao respondeu.
+    [[nodiscard]] virtual P6RecordingInfo describeRecording(const std::string& recordingId) = 0;
 
     // Trecho [startMs, endMs] do arquivo da gravacao, como o P6 devolve (MP4).
     // Lanca P6UnavailableError quando o P6 nao entrega um MP4.
@@ -36,6 +55,7 @@ public:
 };
 
 // Cliente da API HTTP do P6 (scripts/p6_http.py no repositorio do P6):
+//   GET <base>/recordings/<recording_id>
 //   GET <base>/recordings/<recording_id>/stream?start_ms=<ms>&end_ms=<ms>
 // O P6 recorta com ffmpeg -c copy e responde 200 com um MP4 fragmentado.
 class HttpP6RecordingClient : public IP6RecordingClient {
@@ -56,6 +76,8 @@ public:
         std::int64_t startMs,
         std::int64_t endMs
     ) override;
+
+    [[nodiscard]] P6RecordingInfo describeRecording(const std::string& recordingId) override;
 
     [[nodiscard]] std::string describe() const override { return m_options.baseUrl; }
 

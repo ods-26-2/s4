@@ -749,6 +749,9 @@ int main(int argc, char* argv[]) {
     std::shared_ptr<ods::s4::application::ICaptureBufferReader> captureReader;
     std::shared_ptr<ods::s4::domain::IMediaBufferReader> legacyReader;
     std::shared_ptr<ods::s4::infrastructure::P6ReplayTimeline> p6Timeline;
+    // Modo P6: o mesmo cliente tambem atende o recorte direto por recording_id
+    // do ods.s4.capture.command (reconstruir evidencias sem replay).
+    std::shared_ptr<ods::s4::infrastructure::IP6RecordingClient> p6Recordings;
     if (capture.input == CaptureInput::P6Http) {
         if (!kafkaEnabled) {
             // Sem o barramento o S4 nao sabe o que o P6 esta tocando.
@@ -765,6 +768,7 @@ int main(int argc, char* argv[]) {
             auto p6Source = std::make_shared<ods::s4::infrastructure::P6HttpCaptureSource>(
                 p6Timeline, p6Client);
             p6Source->setMaxPostSeconds(depth.maxPostSeconds);
+            p6Recordings = p6Client;
             captureReader = p6Source;
             legacyReader = p6Source;
         } catch (const ods::s4::domain::ODSBaseException& error) {
@@ -906,7 +910,7 @@ int main(int argc, char* argv[]) {
                                                         mediaDir, extractionWorker, s2Options));
             messageRouter->register_handler("ods.s4.capture.command",
                 ods::s4::infrastructure::CaptureCommandHandler(extractClip, repository, kafkaTransport, cameraId,
-                                                               mediaDir, extractionWorker));
+                                                               mediaDir, extractionWorker, p6Recordings));
             messageRouter->register_handler("ods.s4.clip.query",
                 ods::s4::infrastructure::ClipQueryHandler(repository, kafkaTransport));
             messageRouter->start();

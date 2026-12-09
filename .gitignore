@@ -23,3 +23,6 @@ docker-data/
 
 # Ambiente local (nao versionar)
 .env
+
+# Saida do docker build (tee build.log)
+build.log

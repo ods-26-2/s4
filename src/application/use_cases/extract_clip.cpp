@@ -135,6 +135,22 @@ domain::MediaClip ExtractClipUseCase::executeCaptureWindow(
     return saveClip(clipId, eventId, destinationPath, sha256Hash, wallWindow, mediaKind);
 }
 
+domain::MediaClip ExtractClipUseCase::executeReadyContainer(
+    const std::string& eventId,
+    const std::vector<std::uint8_t>& container,
+    const domain::TimeWindow& wallWindow,
+    const std::string& destinationPath,
+    const std::string& clipId,
+    domain::MediaKind mediaKind
+) {
+    if (container.empty()) {
+        throw MediaMuxError("ready container is empty");
+    }
+    m_fileStorage->write(destinationPath, container);
+    const std::string sha256Hash = infrastructure::compute_sha256_hex(container);
+    return saveClip(clipId, eventId, destinationPath, sha256Hash, wallWindow, mediaKind);
+}
+
 domain::MediaClip ExtractClipUseCase::saveClip(
     const std::string& clipId,
     const std::string& eventId,
