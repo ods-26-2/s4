@@ -76,6 +76,23 @@ public:
                 res.set_content(body, "video/mp4");
             }
         });
+        // GET /recordings/<id>: os metadados que o recorte direto confere.
+        m_server.Get(R"(/recordings/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
+            const std::string id = req.matches[1];
+            if (id == "rec-ver6-01") {
+                res.set_content(R"({"recording_id":"rec-ver6-01","source_id":"VER6","duration_ms":55472})",
+                                "application/json");
+            } else if (id == "rec-epi-01") {
+                res.set_content(R"({"recording_id":"rec-epi-01","source_id":"cam-epi","duration_ms":64000})",
+                                "application/json");
+            } else if (id == "rec-vazio") {
+                res.set_content(R"({"recording_id":"rec-vazio","source_id":"VER6","duration_ms":null})",
+                                "application/json");
+            } else {
+                res.status = 404;
+                res.set_content(R"({"detail":"Gravacao nao encontrada."})", "application/json");
+            }
+        });
         m_port = m_server.bind_to_any_port("127.0.0.1");
         m_thread = std::thread([this] { m_server.listen_after_bind(); });
         m_server.wait_until_ready();
@@ -188,6 +205,19 @@ void test_client_builds_route_and_validates_the_answer() {
     ODS_CHECK(failed);
     ODS_CHECK(api.requests() == before);  // recusados antes de chamar o P6
 
+    // Metadados: camera e duracao; 404 vira "gravacao nao existe".
+    const auto info = client.describeRecording("rec-ver6-01");
+    ODS_CHECK(info.recordingId == "rec-ver6-01");
+    ODS_CHECK(info.sourceId == "VER6");
+    ODS_CHECK(info.durationMs == 55472);
+    ODS_CHECK(client.describeRecording("rec-vazio").durationMs == 0);  // duracao desconhecida
+    bool notFound = false;
+    try { (void)client.describeRecording("rec-nao-existe"); } catch (const infrastructure::P6RecordingNotFoundError&) { notFound = true; }
+    ODS_CHECK(notFound);
+    notFound = false;
+    try { (void)client.describeRecording("../etc"); } catch (const infrastructure::P6RecordingNotFoundError&) { notFound = true; }
+    ODS_CHECK(notFound);
+
     // Prefixo de caminho e https.
     infrastructure::HttpP6RecordingClient::Options prefixed;
     prefixed.baseUrl = "http://p6.exemplo:8080/api/p6";
@@ -229,6 +259,16 @@ void test_client_reports_p6_down() {
         failed = std::string(e.what()).find("no response from P6") != std::string::npos;
     }
     ODS_CHECK(failed);
+    // P6 fora do ar nao e "gravacao inexistente".
+    bool down = false;
+    try {
+        (void)client.describeRecording("rec-ver6-01");
+    } catch (const infrastructure::P6RecordingNotFoundError&) {
+        down = false;
+    } catch (const infrastructure::P6UnavailableError& e) {
+        down = std::string(e.what()).find("no response from P6") != std::string::npos;
+    }
+    ODS_CHECK(down);
 }
 
 // Envelopes do P6 alimentam a linha do tempo; os de outros componentes e as
@@ -377,6 +417,143 @@ void test_capture_command_end_to_end() {
         ODS_CHECK(transport->published[1].second.payload["error"]["code"] == "OUT_OF_BUFFER");
         const std::string message = transport->published[1].second.payload["error"]["message"];
         ODS_CHECK(message.find("HTTP 404") != std::string::npos);
+    }
+    std::filesystem::remove_all(mediaDir);
+}
+
+// Recorte direto de uma gravacao (reconstruir a evidencia de um teste
+// antigo): sem replay nenhum tocando, o trecho sai do arquivo do P6, ligado ao
+// event_id original e com o instante ORIGINAL no descritor. A gravacao precisa
+// existir e ser da camera pedida; o fim que passa da duracao e cortado.
+void test_capture_command_cuts_a_recording_directly() {
+    FakeP6Api api;
+    const auto mediaDir = (std::filesystem::temp_directory_path() / "s4-test-p6-recording").string();
+    infrastructure::HttpP6RecordingClient::Options options;
+    options.baseUrl = api.url();
+    options.attempts = 1;
+    auto client = std::make_shared<infrastructure::HttpP6RecordingClient>(options);
+    // Linha do tempo vazia: o P6 nao esta tocando nada.
+    auto source = std::make_shared<infrastructure::P6HttpCaptureSource>(
+        std::make_shared<infrastructure::P6ReplayTimeline>(), client, std::make_shared<FixedClock>(10.0));
+
+    const std::string eventId = "9a976c86-3662-5ea9-af00-f529d5676dc2";
+    const auto original = [](const char* text) { return *application::from_iso8601(text); };
+
+    struct Result {
+        std::string messageId;
+        std::shared_ptr<RecordingTransport> transport;
+        std::shared_ptr<infrastructure::InMemoryMediaClipRepository> repository;
+        std::shared_ptr<test::InMemoryFileStorage> storage;
+    };
+    auto send = [&](const nlohmann::json& payload, bool withClient = true) {
+        Result r;
+        r.repository = std::make_shared<infrastructure::InMemoryMediaClipRepository>();
+        r.storage = std::make_shared<test::InMemoryFileStorage>();
+        auto useCase = std::make_shared<application::ExtractClipUseCase>(
+            r.repository, source, r.storage, source, std::make_shared<infrastructure::P6ContainerMuxer>());
+        r.transport = std::make_shared<RecordingTransport>();
+        infrastructure::CaptureCommandHandler handler(useCase, r.repository, r.transport, "cam-epi", mediaDir,
+                                                      nullptr, withClient ? client : nullptr);
+        B3Envelope command;
+        command.messageType = "command";
+        command.messageId = infrastructure::generate_message_id();
+        command.schema = "ods.s4.capture.command";
+        command.producer = "A3";
+        command.publishedAt = iso(10.0);
+        command.payload = payload;
+        handler("ods.s4.capture.command", command);
+        r.messageId = command.messageId;
+        return r;
+    };
+    auto request = [&](const nlohmann::json& changes, std::initializer_list<const char*> drop = {}) {
+        nlohmann::json p = {{"event_id", eventId}, {"source_id", "VER6"}, {"media_type", "CLIP"},
+                            {"recording_id", "rec-ver6-01"}, {"recording_start_ms", 12000},
+                            {"recording_end_ms", 22000}, {"start_at", "2026-12-04T13:27:39.000Z"},
+                            {"end_at", "2026-12-04T13:27:49.000Z"}};
+        if (changes.is_object()) p.update(changes);
+        for (const char* key : drop) p.erase(key);
+        return p;
+    };
+    auto single_error = [](const Result& r, const std::string& code, const std::string& fragment) {
+        std::lock_guard<std::mutex> lock(r.transport->mutex);
+        if (r.transport->published.size() != 1) return false;
+        const auto& reply = r.transport->published[0].second;
+        const std::string message = reply.payload["error"]["message"];
+        return r.transport->published[0].first == "ods.s4.capture.reply" &&
+               reply.correlationId == r.messageId && reply.payload["status"] == "ERROR" &&
+               reply.payload["error"]["code"] == code && message.find(fragment) != std::string::npos;
+    };
+
+    {   // Sucesso: OK + ods.s4.clip com o event_id e o instante originais.
+        const auto r = send(request({}));
+        std::lock_guard<std::mutex> lock(r.transport->mutex);
+        ODS_CHECK(r.transport->published.size() == 2);
+        ODS_CHECK(r.transport->published[0].first == "ods.s4.capture.reply");
+        ODS_CHECK(r.transport->published[0].second.payload["status"] == "OK");
+        const std::string clipId = r.transport->published[0].second.payload["clip_id"];
+        ODS_CHECK(r.transport->published[1].first == "ods.s4.clip");
+        const auto& clipEvent = r.transport->published[1].second;
+        ODS_CHECK(clipEvent.correlationId == r.messageId);
+        ODS_CHECK(clipEvent.sourceId == "VER6");
+        ODS_CHECK(clipEvent.payload["clip_id"] == clipId);
+        ODS_CHECK(clipEvent.payload["event_id"] == eventId);
+        ODS_CHECK(clipEvent.payload["start_at"] == application::to_iso8601(original("2026-12-04T13:27:39Z")));
+        ODS_CHECK(clipEvent.payload["end_at"] == application::to_iso8601(original("2026-12-04T13:27:49Z")));
+        ODS_CHECK(api.lastQuery() == "rec-ver6-01?12000-22000");
+        const auto clips = r.repository->findByEventId(eventId);
+        ODS_CHECK(clips.size() == 1);
+        ODS_CHECK(clips[0].clipId() == clipId);
+        ODS_CHECK(clips[0].timeWindow().startTime() == original("2026-12-04T13:27:39Z"));
+        const auto& written = r.storage->contents(clips[0].filePath());
+        ODS_CHECK(infrastructure::looks_like_mp4(written));
+        ODS_CHECK(std::string(written.begin(), written.end()).find("start=12000;end=22000") != std::string::npos);
+        ODS_CHECK(clips[0].sha256Hash() == infrastructure::compute_sha256_hex(written));
+    }
+    {   // Camera em outra caixa e sem source_id: aceitas, rotulo como o P6 registra.
+        for (const auto& payload : {request({{"source_id", "ver6"}}), request({}, {"source_id"})}) {
+            const auto r = send(payload);
+            std::lock_guard<std::mutex> lock(r.transport->mutex);
+            ODS_CHECK(r.transport->published.size() == 2);
+            ODS_CHECK(r.transport->published[1].second.sourceId == "VER6");
+        }
+    }
+    {   // Fim alem da duracao (55472 ms): corta no fim e encurta o descritor igual.
+        const auto r = send(request({{"recording_start_ms", 50000}, {"recording_end_ms", 60000}}));
+        ODS_CHECK(api.lastQuery() == "rec-ver6-01?50000-55472");
+        const auto clips = r.repository->findByEventId(eventId);
+        ODS_CHECK(clips.size() == 1);
+        ODS_CHECK(clips[0].timeWindow().endTime() ==
+                  original("2026-12-04T13:27:39Z") + std::chrono::milliseconds(5472));
+    }
+
+    // Recusas na hora, numa resposta so, sem pedir o trecho ao P6.
+    const int cutsBefore = api.requests();
+    ODS_CHECK(single_error(send(request({{"source_id", "cam-epi"}})), "SOURCE_NOT_FOUND", "from camera 'VER6'"));
+    ODS_CHECK(single_error(send(request({{"recording_id", "rec-nao-existe"}})), "SOURCE_NOT_FOUND", "HTTP 404"));
+    ODS_CHECK(single_error(send(request({}), false), "SOURCE_NOT_FOUND", "--p6-http-url"));
+    ODS_CHECK(single_error(send(request({{"recording_start_ms", 56000}, {"recording_end_ms", 60000}})),
+                           "OUT_OF_BUFFER", "past the end"));
+    ODS_CHECK(single_error(send(request({{"recording_start_ms", 0}, {"recording_end_ms", 400000}})),
+                           "OUT_OF_BUFFER", "longer than"));
+    ODS_CHECK(single_error(send(request({}, {"start_at"})), "OUT_OF_BUFFER", "start_at and end_at"));
+    ODS_CHECK(single_error(send(request({{"end_at", "2026-12-04T13:27:30.000Z"}})), "OUT_OF_BUFFER", "start_at and end_at"));
+    ODS_CHECK(single_error(send(request({}, {"recording_end_ms"})), "OUT_OF_BUFFER", "recording_start_ms and recording_end_ms"));
+    ODS_CHECK(single_error(send(request({{"recording_start_ms", -5}})), "OUT_OF_BUFFER", "recording_start_ms and recording_end_ms"));
+    ODS_CHECK(single_error(send(request({{"recording_end_ms", 1e300}})), "OUT_OF_BUFFER", "recording_start_ms and recording_end_ms"));
+    ODS_CHECK(single_error(send(request({{"recording_start_ms", "12000"}})), "OUT_OF_BUFFER", "recording_start_ms and recording_end_ms"));
+    ODS_CHECK(single_error(send(request({{"media_type", "SNAPSHOT"}})), "OUT_OF_BUFFER", "CLIP only"));
+    ODS_CHECK(api.requests() == cutsBefore);
+
+    {   // O P6 aceita a gravacao mas o recorte falha: OK, depois o ERROR com o motivo.
+        const auto r = send(request({{"recording_id", "rec-vazio"}}));
+        std::lock_guard<std::mutex> lock(r.transport->mutex);
+        ODS_CHECK(r.transport->published.size() == 2);
+        ODS_CHECK(r.transport->published[0].second.payload["status"] == "OK");
+        ODS_CHECK(r.transport->published[1].first == "ods.s4.capture.reply");
+        ODS_CHECK(r.transport->published[1].second.payload["error"]["code"] == "OUT_OF_BUFFER");
+        const std::string message = r.transport->published[1].second.payload["error"]["message"];
+        ODS_CHECK(message.find("not an MP4") != std::string::npos);
+        ODS_CHECK(r.repository->findByEventId(eventId).empty());
     }
     std::filesystem::remove_all(mediaDir);
 }
@@ -596,6 +773,7 @@ int main() {
     test_handler_feeds_the_timeline_only_with_p6_replay();
     test_source_and_use_case_turn_a_window_into_a_clip();
     test_capture_command_end_to_end();
+    test_capture_command_cuts_a_recording_directly();
     test_http_post_event_with_p6_input();
     test_events_only_use_their_own_source();
     test_stopped_replay_is_not_reused_for_later_requests();

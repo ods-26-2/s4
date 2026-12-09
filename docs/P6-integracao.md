@@ -70,6 +70,52 @@ tempo real) e descarta um estado cuja posição salta dentro da mesma sessão
   `captured_at` no envelope (já é assim).
 - A porta 8080 publicada no container e liberada no firewall só para a VM do S4.
 
+### Recorte direto de uma gravação (reconstruir evidências)
+
+Para refazer a evidência de uma ocorrência antiga sem rodar o pipeline de novo
+(ex.: testes do A3 em que o S4 não tinha o vídeo do VER6), o
+`ods.s4.capture.command` aceita, no modo `--p6-http-url`, três campos
+opcionais. Com eles o trecho sai **direto do arquivo da gravação**, sem replay
+tocando:
+
+```json
+"payload": {
+  "event_id": "9a976c86-3662-5ea9-af00-f529d5676dc2",
+  "source_id": "VER6",
+  "media_type": "CLIP",
+  "recording_id": "rec-ver6-01",
+  "recording_start_ms": 12000,
+  "recording_end_ms": 22000,
+  "start_at": "2026-12-04T13:27:39.000Z",
+  "end_at": "2026-12-04T13:27:49.000Z"
+}
+```
+
+| Campo | Significado |
+|---|---|
+| `recording_id` | gravação do P6 (`GET /recordings`) |
+| `recording_start_ms`, `recording_end_ms` | trecho **dentro do arquivo**, em ms desde o início do vídeo |
+| `start_at`, `end_at` | instante **original** que o trecho mostra; vai para o descritor (`start_at`/`end_at` do clipe) |
+| `event_id` | evento a que o clipe novo fica ligado (o clipe antigo continua; a consulta devolve os dois) |
+| `source_id` | câmera esperada; precisa ser a da gravação (sem diferença de maiúsculas) |
+
+O S4 consulta `GET /recordings/<id>` no P6 antes de cortar:
+
+| Situação | Resposta |
+|---|---|
+| Tudo certo | `OK` + `clip_id` na hora; depois `ods.s4.clip` (rótulo = câmera registrada no P6) |
+| Gravação de outra câmera ou inexistente | `ERROR SOURCE_NOT_FOUND` (resposta única) |
+| S4 fora do modo `--p6-http-url` | `ERROR SOURCE_NOT_FOUND` |
+| `recording_start_ms` além da duração | `ERROR OUT_OF_BUFFER` |
+| `recording_end_ms` além da duração | corta no fim do arquivo e encurta `end_at` o mesmo tanto |
+| Trecho maior que 300 s, campos ausentes, `start_at ≥ end_at`, `SNAPSHOT` | `ERROR OUT_OF_BUFFER` com o motivo |
+| P6 aceita a gravação mas o recorte falha | `OK`, depois um segundo reply `ERROR OUT_OF_BUFFER` com o motivo |
+
+A sincronização (que trecho do arquivo corresponde a cada ocorrência) é de quem
+pede: com o instante em que a reprodução original começou (T0), a posição de
+uma ocorrência é `(started_at − T0) mod duração`. Sem `recording_id`, o
+comando funciona como antes.
+
 ## Tópicos (os dois modos)
 
 | Direção | Tópico | Papel |

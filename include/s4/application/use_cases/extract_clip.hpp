@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "s4/application/dtos/extracted_segment.hpp"
 #include "s4/application/services/capture_buffer_reader.hpp"
@@ -68,6 +69,19 @@ public:
         const std::string& clipId = {},
         domain::MediaKind mediaKind = domain::MediaKind::VideoClip,
         const CaptureSelector& selector = {}
+    );
+
+    // Recorte que ja chega como container pronto, fora do buffer: o trecho de
+    // uma gravacao do P6 pedido por recording_id. Os bytes sao gravados como
+    // estao; wallWindow e o instante ORIGINAL que o trecho mostra (o pedido
+    // informa), nao a hora do recorte. Nao usa buffer nem muxer.
+    domain::MediaClip executeReadyContainer(
+        const std::string& eventId,
+        const std::vector<std::uint8_t>& container,
+        const domain::TimeWindow& wallWindow,
+        const std::string& destinationPath,
+        const std::string& clipId = {},
+        domain::MediaKind mediaKind = domain::MediaKind::VideoClip
     );
 
     // S4.3: todo clipe nasce com o expires_at desta politica (o mesmo que os

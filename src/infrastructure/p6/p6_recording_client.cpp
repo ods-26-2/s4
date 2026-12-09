@@ -1,6 +1,7 @@
 #include "s4/infrastructure/p6/p6_recording_client.hpp"
 
 #include <httplib.h>
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -29,6 +30,14 @@ bool valid_recording_id(const std::string& id) {
 std::pair<time_t, time_t> split_seconds(double seconds) {
     const double whole = std::floor(seconds);
     return {static_cast<time_t>(whole), static_cast<time_t>((seconds - whole) * 1e6)};
+}
+
+void configure(httplib::Client& client, const HttpP6RecordingClient::Options& options) {
+    const auto connect = split_seconds(options.connectTimeoutSeconds);
+    const auto read = split_seconds(options.readTimeoutSeconds);
+    client.set_connection_timeout(connect.first, connect.second);
+    client.set_read_timeout(read.first, read.second);
+    client.set_keep_alive(false);
 }
 
 std::string snippet(const std::string& body) {
@@ -91,11 +100,7 @@ std::vector<std::uint8_t> HttpP6RecordingClient::fetchCut(
     std::string lastError;
     for (int attempt = 1; attempt <= m_options.attempts; ++attempt) {
         httplib::Client client(m_schemeHostPort);
-        const auto connect = split_seconds(m_options.connectTimeoutSeconds);
-        const auto read = split_seconds(m_options.readTimeoutSeconds);
-        client.set_connection_timeout(connect.first, connect.second);
-        client.set_read_timeout(read.first, read.second);
-        client.set_keep_alive(false);
+        configure(client, m_options);
 
         const auto result = client.Get(path);
         if (!result) {
@@ -116,6 +121,53 @@ std::vector<std::uint8_t> HttpP6RecordingClient::fetchCut(
             // corpo vazio ou que nao e MP4 e falha do recorte, nao clipe.
             lastError = "P6 answered 200 for " + path + " but the body is not an MP4 (" +
                         std::to_string(bytes.size()) + " bytes)";
+        }
+        if (attempt < m_options.attempts) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+    }
+    throw P6UnavailableError(lastError);
+}
+
+P6RecordingInfo HttpP6RecordingClient::describeRecording(const std::string& recordingId) {
+    if (!valid_recording_id(recordingId)) {
+        throw P6RecordingNotFoundError("P6 recording_id is not usable in a URL: '" + recordingId + "'");
+    }
+    const std::string path = m_pathPrefix + "/recordings/" + recordingId;
+    std::string lastError;
+    for (int attempt = 1; attempt <= m_options.attempts; ++attempt) {
+        httplib::Client client(m_schemeHostPort);
+        configure(client, m_options);
+
+        const auto result = client.Get(path);
+        if (!result) {
+            lastError = "no response from P6 at " + m_options.baseUrl + " (" +
+                        httplib::to_string(result.error()) + ")";
+        } else if (result->status == 404) {
+            throw P6RecordingNotFoundError("P6 has no recording '" + recordingId + "' (HTTP 404 for " +
+                                           path + ")");
+        } else if (result->status != 200) {
+            lastError = "P6 answered HTTP " + std::to_string(result->status) + " for " + path +
+                        ": " + snippet(result->body);
+            if (result->status >= 400 && result->status < 500) {
+                break;
+            }
+        } else {
+            const auto body = nlohmann::json::parse(result->body, nullptr, false);
+            if (!body.is_object()) {
+                throw P6UnavailableError("P6 answered 200 for " + path + " but the body is not JSON: " +
+                                         snippet(result->body));
+            }
+            P6RecordingInfo info;
+            info.recordingId = recordingId;
+            if (body.contains("source_id") && body["source_id"].is_string()) {
+                info.sourceId = body["source_id"].get<std::string>();
+            }
+            if (body.contains("duration_ms") && body["duration_ms"].is_number()) {
+                const double duration = body["duration_ms"].get<double>();
+                info.durationMs = duration > 0.0 ? static_cast<std::int64_t>(duration) : 0;
+            }
+            return info;
         }
         if (attempt < m_options.attempts) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
