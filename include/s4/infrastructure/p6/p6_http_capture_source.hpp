@@ -46,6 +46,16 @@ public:
     [[nodiscard]] domain::Nanoseconds toCaptureTsNs(
         std::chrono::system_clock::time_point wallClock) const override;
     [[nodiscard]] bool sourceStalled() const override;
+    // Restringe o recorte a camera/sessao do pedido: o evento do VER6 so sai
+    // de um replay do VER6.
+    [[nodiscard]] application::ExtractedSegment extractCaptureWindowFor(
+        const domain::CaptureWindow& window,
+        double waitTimeoutSeconds,
+        const application::CaptureSelector& selector
+    ) override;
+    [[nodiscard]] std::string activeSourceId() const override;
+    // Replay parado nao vira "ultimo trecho tocado": ver a porta.
+    [[nodiscard]] bool anchorsStalledRequestsAtNewest() const override { return false; }
 
     // --- IMediaBufferReader (caminho legado start_ms/end_ms do POST) ---------
     // Nao existe quadro solto no modo P6: o caminho legado recebe a recusa.

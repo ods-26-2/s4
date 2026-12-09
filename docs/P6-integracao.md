@@ -48,6 +48,9 @@ ring buffer nem GStreamer na captura.
 | Janela que atravessa o fim do vídeo (LOOP) | clipe da passagem que mais cobre a janela, cortado no limite dela |
 | Pós-evento ainda não tocado | espera o replay chegar ao fim da janela (até o limite de espera do pedido) |
 | Nenhum replay cobre a janela | `OUT_OF_BUFFER` (HTTP 422) |
+| Pedido com `source_id` (evento do S2, comando ou `POST` com `source_id`) | só o replay **dessa câmera** serve; se no horário pedido o P6 tocava outro cenário, `OUT_OF_BUFFER` em vez do vídeo de outra equipe |
+| Pedido com `session_id` de um replay do P6 | só aquela passagem do replay |
+| Pedido sem `source_id` | o replay que mais cobre a janela; o clipe sai rotulado com a câmera desse replay |
 | P6 fora do ar, HTTP de erro ou resposta que não é MP4 | `OUT_OF_BUFFER` com o motivo no barramento; HTTP 503 na API |
 
 O S4 usa a velocidade **medida** entre os estados (o P6 toca ~7% abaixo do

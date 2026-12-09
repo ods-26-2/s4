@@ -91,7 +91,8 @@ domain::MediaClip ExtractClipUseCase::executeCaptureWindow(
     const std::string& destinationPath,
     double waitTimeoutSeconds,
     const std::string& clipId,
-    domain::MediaKind mediaKind
+    domain::MediaKind mediaKind,
+    const CaptureSelector& selector
 ) {
     if (!supportsCaptureWindows()) {
         // Falhar e melhor que o caminho legado: o legado gravaria bytes
@@ -104,7 +105,8 @@ domain::MediaClip ExtractClipUseCase::executeCaptureWindow(
 
     // A espera pelo fim da janela acontece DENTRO da porta: o pos-evento ainda
     // esta sendo capturado quando o pedido chega.
-    const ExtractedSegment segment = m_captureBuffer->extractCaptureWindow(window, waitTimeoutSeconds);
+    const ExtractedSegment segment =
+        m_captureBuffer->extractCaptureWindowFor(window, waitTimeoutSeconds, selector);
     // Fonte que ja entrega o container pronto (o recorte MP4 do P6): nao ha
     // quadros para muxar, e a janela do descritor e a que ela cobriu.
     const bool readyContainer = !segment.container.empty();

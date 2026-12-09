@@ -62,9 +62,21 @@ domain::BufferStats P6HttpCaptureSource::bufferStats() const {
     return stats;
 }
 
+std::string P6HttpCaptureSource::activeSourceId() const {
+    return m_timeline->coverage(nowNs()).sourceId;
+}
+
 application::ExtractedSegment P6HttpCaptureSource::extractCaptureWindow(
     const domain::CaptureWindow& window,
     double waitTimeoutSeconds
+) {
+    return extractCaptureWindowFor(window, waitTimeoutSeconds, {});
+}
+
+application::ExtractedSegment P6HttpCaptureSource::extractCaptureWindowFor(
+    const domain::CaptureWindow& window,
+    double waitTimeoutSeconds,
+    const application::CaptureSelector& selector
 ) {
     // Como no ring buffer: fim alem de max_post a frente do momento mais
     // recente nao vai ser alcancado a tempo; recusa ja (OUT_OF_BUFFER/422).
@@ -94,10 +106,22 @@ application::ExtractedSegment P6HttpCaptureSource::extractCaptureWindow(
         std::this_thread::sleep_for(kWaitSlice);
     }
 
-    const auto cut = m_timeline->plan(window.startNs(), window.endNs(), nowNs());
+    const Nanoseconds now = nowNs();
+    const auto cut = m_timeline->plan(window.startNs(), window.endNs(), now,
+                                      selector.sourceId, selector.sessionId);
     if (!cut) {
-        throw domain::WindowNotInBufferError(
-            "no P6 replay covers the requested window (is a P6 replay playing?)");
+        // Diz o que o P6 tocava: e o que explica um evento sem video (o
+        // cenario daquela camera nao estava em replay naquele horario).
+        const auto playing = m_timeline->coverage(now);
+        std::string message = selector.sourceId.empty()
+            ? "no P6 replay covers the requested window"
+            : "no P6 replay of source '" + selector.sourceId + "' covers the requested window";
+        message += playing.any
+            ? " (P6 is playing " + playing.recordingId + " from source '" + playing.sourceId + "')"
+            : " (no P6 replay is playing)";
+        std::cerr << "[S4/P6] " << message
+                  << (selector.requestTag.empty() ? "" : " for " + selector.requestTag) << std::endl;
+        throw domain::WindowNotInBufferError(message);
     }
 
     application::ExtractedSegment segment{
@@ -106,7 +130,9 @@ application::ExtractedSegment P6HttpCaptureSource::extractCaptureWindow(
     const auto started = std::chrono::steady_clock::now();
     segment.container = m_client->fetchCut(cut->recordingId, cut->startMs, cut->endMs);
     std::cerr << "[S4/P6] cut " << cut->recordingId << " [" << cut->startMs << ", " << cut->endMs
-              << "] ms (session " << cut->sessionId << "): " << segment.container.size()
+              << "] ms (source " << cut->sourceId << ", session " << cut->sessionId << ")"
+              << (selector.requestTag.empty() ? "" : " for " + selector.requestTag)
+              << ": " << segment.container.size()
               << " bytes in "
               << std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started).count()

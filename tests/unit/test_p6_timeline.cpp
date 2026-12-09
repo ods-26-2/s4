@@ -213,6 +213,40 @@ void test_history_is_pruned() {
     ODS_CHECK(t.positionAt("B", at(201.0)).has_value());
 }
 
+// Caso do A3: o P6 tocou o rec-epi-01 (cam-epi) e depois o rec-ver6-01
+// (VER6). Um evento do VER6 so pode sair do replay do VER6, mesmo que a
+// janela caia no horario do EPI (ai nao sai clipe nenhum).
+void test_plan_filters_by_source_and_session() {
+    P6ReplayTimeline t;
+    t.onSessionStarted("epi", "rec-epi-01", "cam-epi", "START", at(0.0));
+    for (int s = 1; s <= 9; ++s) {
+        t.onState("epi", "rec-epi-01", "cam-epi", "PLAYING", 950 * s, 64000, 1.0, at(s));
+    }
+    t.onSessionStarted("ver6", "rec-ver6-01", "VER6", "START", at(10.0));
+    for (int s = 11; s <= 20; ++s) {
+        t.onState("ver6", "rec-ver6-01", "VER6", "PLAYING", 950 * (s - 10), 30000, 1.0, at(s));
+    }
+    const Nanoseconds now = at(20.0);
+    ODS_CHECK(t.coverage(now).sourceId == "VER6");
+
+    const auto ver6 = t.plan(at(12.0), at(15.0), now, "VER6");
+    ODS_CHECK(ver6.has_value() && ver6->recordingId == "rec-ver6-01" && ver6->sessionId == "ver6");
+    ODS_CHECK(t.plan(at(12.0), at(15.0), now, "ver6").has_value());       // sem diferenciar caixa
+    ODS_CHECK(!t.plan(at(2.0), at(5.0), now, "VER6").has_value());        // so EPI nesse horario
+    const auto epi = t.plan(at(2.0), at(5.0), now, "cam-epi");
+    ODS_CHECK(epi.has_value() && epi->recordingId == "rec-epi-01");
+    ODS_CHECK(!t.plan(at(12.0), at(15.0), now, "cam-epi").has_value());   // so VER6 nesse horario
+
+    // Sem camera: a passagem que mais cobre (VER6, 3 s contra 2 s do EPI).
+    ODS_CHECK(t.plan(at(8.0), at(13.0), now)->recordingId == "rec-ver6-01");
+    // session_id do P6 escolhe a passagem exata, cortada no fim dela.
+    const auto bySession = t.plan(at(8.0), at(13.0), now, "VER6", "epi");
+    ODS_CHECK(bySession.has_value() && bySession->recordingId == "rec-epi-01");
+    ODS_CHECK(bySession->endNs == at(10.0) && bySession->truncatedAtEnd);
+    // session_id que nao e de replay do P6 nao restringe: vale a camera.
+    ODS_CHECK(t.plan(at(12.0), at(15.0), now, "VER6", "sessao-ao-vivo")->recordingId == "rec-ver6-01");
+}
+
 } // namespace
 
 int main() {
@@ -225,6 +259,7 @@ int main() {
     test_state_before_session_marker();
     test_empty_timeline();
     test_history_is_pruned();
+    test_plan_filters_by_source_and_session();
     std::cout << "test_p6_timeline: OK\n";
     return 0;
 }

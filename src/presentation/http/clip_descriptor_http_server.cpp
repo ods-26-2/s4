@@ -187,6 +187,9 @@ std::optional<long long> extract_json_int(const std::string& body, const std::st
 // Campos aceitos por POST /api/v1/events, ja validados.
 struct EventRequest {
     std::string eventId;
+    // Camera de onde o trecho tem que sair (opcional; no modo --p6-http-url so
+    // o replay dessa camera serve).
+    std::string sourceId;
     // Janela em relogio de CAPTURA (ns). Ausente = "agora" no relogio de captura.
     bool hasCaptureTs{false};
     domain::Nanoseconds captureTsNs{0};
@@ -236,6 +239,7 @@ std::optional<double> extract_json_double(const std::string& body, const std::st
 EventRequest parse_event_request(const std::string& body) {
     EventRequest request;
     request.eventId = extract_json_string(body, "event_id");
+    request.sourceId = extract_json_string(body, "source_id");
 
     const auto captureTs = extract_json_int(body, "capture_ts_ns");
     if (captureTs.has_value()) {
@@ -541,7 +545,9 @@ ClipDescriptorHttpServer::ClipDescriptorHttpServer(
                         // post_window_seconds grande prenderia a thread do
                         // servidor ate o timeout do cliente.
                         const auto clip = m_impl->clipUseCase->executeCaptureWindow(
-                            eventId, window, outputPath, kCaptureWindowWaitTimeoutSeconds
+                            eventId, window, outputPath, kCaptureWindowWaitTimeoutSeconds, {},
+                            domain::MediaKind::VideoClip,
+                            application::CaptureSelector{parsed.sourceId, {}, "http event_id=" + eventId}
                         );
                         m_impl->notifyClipCreated(clip);
                         const auto descriptor = m_impl->controller->getClipDescriptor(clip.clipId());

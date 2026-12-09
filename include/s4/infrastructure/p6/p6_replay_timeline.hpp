@@ -61,6 +61,7 @@ struct P6TimelineCoverage {
     domain::Nanoseconds newestNs{0};
     std::string sessionId;
     std::string recordingId;
+    std::string sourceId;
     std::size_t anchors{0};
     std::uint64_t statesReceived{0};
 };
@@ -112,9 +113,16 @@ public:
     // Trecho do arquivo para a janela [startNs, endNs]. Escolhe a passagem que
     // mais cobre a janela e corta a janela aos limites dela. Sem passagem que
     // cubra parte da janela, devolve nullopt.
+    //
+    // sessionId/sourceId restringem as passagens candidatas: com sessionId de
+    // uma passagem conhecida, so ela; senao, com sourceId, so as passagens
+    // dessa camera (sem diferenciar maiusculas). Uma janela que so tem replay
+    // de OUTRA camera devolve nullopt, nunca o video de outra equipe.
     [[nodiscard]] std::optional<P6CutPlan> plan(domain::Nanoseconds startNs,
                                                 domain::Nanoseconds endNs,
-                                                domain::Nanoseconds nowNs) const;
+                                                domain::Nanoseconds nowNs,
+                                                const std::string& sourceId = {},
+                                                const std::string& sessionId = {}) const;
 
     // Posicao (ms) no arquivo de uma passagem num instante; exposta para teste.
     [[nodiscard]] std::optional<std::int64_t> positionAt(const std::string& sessionId,

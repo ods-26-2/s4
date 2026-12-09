@@ -94,6 +94,8 @@ struct CaptureJob {
     std::string mediaDir;
     std::string commandMessageId;
     ClipEventContext context;
+    // Camera/sessao pedidas no comando: o recorte so sai do video dessa fonte.
+    application::CaptureSelector selector;
 
     void operator()() const {
         const auto started = std::chrono::steady_clock::now();
@@ -102,7 +104,7 @@ struct CaptureJob {
             // Sem event_id no comando o clipe e gravado SEM evento: o
             // descritor (aqui e no clip.query.reply) traz event_id null.
             const auto clip = extractClip->executeCaptureWindow(
-                eventId, window, outputPath, kWaitTimeoutSeconds, clipId, kind);
+                eventId, window, outputPath, kWaitTimeoutSeconds, clipId, kind, selector);
             if (transport) transport->publish("ods.s4.clip", clip_event_envelope(clip, context));
             std::cerr << "[S4] capture clip written: clip_id=" << clipId << " in "
                       << std::fixed << std::setprecision(1)
@@ -139,7 +141,12 @@ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelop
     if (envelope.messageType != "command") return;
     try {
         const auto& p = envelope.payload;
-        const std::string sourceId = p.value("source_id", m_sourceId);
+        // source_id pedido no comando (vazio = qualquer fonte). O rotulo do
+        // clipe sem source_id e a camera da fonte ativa, ou --camera.
+        const std::string requestedSourceId =
+            p.contains("source_id") && p["source_id"].is_string() ? p["source_id"].get<std::string>()
+                                                                  : std::string{};
+        std::string sourceId = requestedSourceId.empty() ? m_sourceId : requestedSourceId;
         const std::string mediaType = p.value("media_type", "CLIP");
         const bool snapshot = mediaType == "SNAPSHOT";
         std::string eventId;
@@ -162,6 +169,11 @@ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelop
             return;
         }
         const auto buffer = m_extractClip->captureBuffer();
+        if (requestedSourceId.empty()) {
+            const std::string active = buffer->activeSourceId();
+            if (!active.empty()) sourceId = active;
+        }
+        const std::string requestedSessionId = sessionId;
 
         // 6c: at (SNAPSHOT) e start_at/end_at (CLIP) dizem QUAL instante
         // capturar. Antes eram ignorados e valia o quadro mais recente quando o
@@ -207,7 +219,9 @@ void CaptureCommandHandler::operator()(const std::string& topic, const B3Envelop
             (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(),
             m_mediaDir, envelope.messageId,
             // Captura manual: o correlation_id referencia o message_id do comando.
-            ClipEventContext{sourceId, sessionId, envelope.messageId, envelope.capturedAt}};
+            ClipEventContext{sourceId, sessionId, envelope.messageId, envelope.capturedAt},
+            application::CaptureSelector{requestedSourceId, requestedSessionId,
+                                         "command=" + envelope.messageId + " clip_id=" + clipId}};
         if (!m_worker) {
             job();
         } else if (!m_worker->submit(job)) {

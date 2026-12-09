@@ -23,6 +23,10 @@ PlannedWindow settle(
     const bool overlapsBuffer = requested.endNs() >= stats.oldestCaptureTsNs &&
                                 requested.startNs() <= stats.newestCaptureTsNs;
     if (!overlapsBuffer && buffer.sourceStalled()) {
+        if (!buffer.anchorsStalledRequestsAtNewest()) {
+            throw domain::WindowNotInBufferError(
+                "the video source is stopped and has no video for the requested instant");
+        }
         return {CaptureWindow::around(stats.newestCaptureTsNs, fallbackPre, fallbackPost), true};
     }
     if (requested.endNs() < stats.oldestCaptureTsNs) {

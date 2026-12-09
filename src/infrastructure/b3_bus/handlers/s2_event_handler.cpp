@@ -56,6 +56,8 @@ struct S2CaptureJob {
     std::string mediaDir;
     double waitTimeoutSeconds;
     ClipEventContext context;
+    // Camera/sessao do evento: o recorte so pode sair do video dessa fonte.
+    application::CaptureSelector selector;
 
     void operator()() const {
         // A fila e serial: se o mesmo evento entrou duas vezes antes de o
@@ -68,7 +70,8 @@ struct S2CaptureJob {
         try {
             std::filesystem::create_directories(mediaDir);
             const auto clip = extractClip->executeCaptureWindow(
-                eventId, window, outputPath, waitTimeoutSeconds, clipId);
+                eventId, window, outputPath, waitTimeoutSeconds, clipId,
+                domain::MediaKind::VideoClip, selector);
             std::cerr << "S2 event clip written: " << outputPath << " in "
                       << seconds_text(std::chrono::duration<double>(
                              std::chrono::steady_clock::now() - started).count())
@@ -163,8 +166,20 @@ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& enve
             sessionId = *envelope.sessionId;
         } else if (p.contains("session_id") && p["session_id"].is_string()) {
             sessionId = p["session_id"].get<std::string>();
-        } else {
+        }
+        // A sessao que o EVENTO trouxe restringe o recorte; a do buffer so
+        // rotula o clipe quando o evento nao trouxe nenhuma.
+        const std::string eventSessionId = sessionId;
+        if (sessionId.empty()) {
             sessionId = cb->bufferStats().sessionId;
+        }
+        const std::string eventSourceId = envelope.sourceId.value_or("");
+        std::string clipSourceId = eventSourceId;
+        if (clipSourceId.empty()) {
+            clipSourceId = cb->activeSourceId();
+        }
+        if (clipSourceId.empty()) {
+            clipSourceId = m_sourceId;
         }
         const std::string clipId = generate_clip_id_uuid();
         S2CaptureJob job{
@@ -172,8 +187,10 @@ void S2EventHandler::operator()(const std::string& topic, const B3Envelope& enve
             (std::filesystem::path(m_mediaDir) / (clipId + ".mp4")).string(),
             m_mediaDir, m_options.waitTimeoutSeconds,
             // Captura automatica: o correlation_id referencia o event_id.
-            ClipEventContext{envelope.sourceId.value_or(m_sourceId), sessionId,
-                             eventId.empty() ? envelope.messageId : eventId, envelope.capturedAt}};
+            ClipEventContext{clipSourceId, sessionId,
+                             eventId.empty() ? envelope.messageId : eventId, envelope.capturedAt},
+            application::CaptureSelector{eventSourceId, eventSessionId,
+                                         "event_id=" + eventId + " clip_id=" + clipId}};
         if (!m_worker) {
             job();
         } else if (!m_worker->submit(job)) {

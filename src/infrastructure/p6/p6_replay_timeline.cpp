@@ -1,6 +1,7 @@
 #include "s4/infrastructure/p6/p6_replay_timeline.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace ods::s4::infrastructure {
@@ -34,6 +35,20 @@ double interval_rate(const P6ReplayAnchor& a, const P6ReplayAnchor& b) {
 // Um salto maior dentro da MESMA passagem e estado velho (ver onState).
 constexpr double kJumpToleranceMs = 2500.0;
 constexpr double kJumpToleranceFraction = 0.10;
+
+// source_id vem de equipes diferentes ("VER6", "ver6"): compara sem caixa.
+bool same_source(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool known_state(const std::string& state) {
     return state == "PLAYING" || state == "PAUSED" || state == "STOPPED";
@@ -287,6 +302,7 @@ P6TimelineCoverage P6ReplayTimeline::coverage(Nanoseconds nowNs) const {
             result.newestNs = end;
             result.sessionId = pass.sessionId;
             result.recordingId = pass.recordingId;
+            result.sourceId = pass.sourceId;
         }
         result.any = true;
     }
@@ -309,13 +325,25 @@ bool P6ReplayTimeline::stalled(Nanoseconds nowNs) const {
 std::optional<P6CutPlan> P6ReplayTimeline::plan(
     Nanoseconds startNs,
     Nanoseconds endNs,
-    Nanoseconds nowNs
+    Nanoseconds nowNs,
+    const std::string& sourceId,
+    const std::string& sessionId
 ) const {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // session_id de uma passagem conhecida identifica o replay exato; vale mais
+    // que a camera (um session_id que nao e do P6, como o de uma sessao ao vivo,
+    // nao restringe nada).
+    const bool bySession = !sessionId.empty() &&
+        std::any_of(m_passes.begin(), m_passes.end(),
+                    [&](const P6ReplayPass& p) { return p.sessionId == sessionId; });
     const P6ReplayPass* best = nullptr;
     Nanoseconds bestOverlap = 0;
     for (const auto& pass : m_passes) {
         if (pass.anchors.empty() || pass.recordingId.empty()) {
+            continue;
+        }
+        if (bySession ? pass.sessionId != sessionId
+                      : (!sourceId.empty() && !same_source(pass.sourceId, sourceId))) {
             continue;
         }
         const Nanoseconds coverStart = coverStartLocked(pass);

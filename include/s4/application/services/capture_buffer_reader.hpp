@@ -1,12 +1,26 @@
 #pragma once
 
 #include <chrono>
+#include <string>
 
 #include "s4/application/dtos/extracted_segment.hpp"
 #include "s4/domain/entities/ring_buffer.hpp"
 #include "s4/domain/value_objects/capture_window.hpp"
 
 namespace ods::s4::application {
+
+// De QUAL fonte o trecho tem que sair. Vazio = qualquer uma.
+//
+// Importa quando o buffer cobre varias fontes ao longo do tempo: no modo
+// --p6-http-url o P6 toca cenarios de equipes diferentes (rec-epi-01, o do
+// VER6...), e um evento do VER6 nao pode virar um recorte do cenario que por
+// acaso estava tocando naquela hora. Fontes de uma camera so (o ring buffer)
+// ignoram o seletor.
+struct CaptureSelector {
+    std::string sourceId;    // source_id do evento/comando
+    std::string sessionId;   // session_id do evento/comando, quando veio
+    std::string requestTag;  // so para o log: clip_id/event_id do pedido
+};
 
 // Porta de leitura do ring buffer NO RELOGIO DE CAPTURA.
 //
@@ -77,6 +91,28 @@ public:
     // Nesse caso o pos-evento nunca vai chegar: quem extrai nao deve esperar
     // por ele, e o instante pedido pode nem existir no buffer.
     [[nodiscard]] virtual bool sourceStalled() const { return false; }
+
+    // Como extractCaptureWindow, mas restrito a fonte/sessao do pedido. Quem
+    // so tem uma fonte (o ring buffer) ignora o seletor.
+    [[nodiscard]] virtual ExtractedSegment extractCaptureWindowFor(
+        const domain::CaptureWindow& window,
+        double waitTimeoutSeconds,
+        const CaptureSelector& selector
+    ) {
+        (void)selector;
+        return extractCaptureWindow(window, waitTimeoutSeconds);
+    }
+
+    // Camera da fonte que esta tocando agora, para rotular o clipe de um
+    // pedido que nao disse a camera. Vazio = a fonte nao sabe (vale --camera).
+    [[nodiscard]] virtual std::string activeSourceId() const { return {}; }
+
+    // Com a fonte parada e um pedido fora do que o buffer tem, vale usar os
+    // quadros mais recentes? No ring buffer sim (o replay que acabou ainda e
+    // o video daquela camera). No P6 nao: replay parado e cenario trocado sao
+    // normais, e o ultimo trecho tocado pode ser de outra equipe e de minutos
+    // antes -- melhor OUT_OF_BUFFER que um clipe do instante errado.
+    [[nodiscard]] virtual bool anchorsStalledRequestsAtNewest() const { return true; }
 };
 
 } // namespace ods::s4::application
